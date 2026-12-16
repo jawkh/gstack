@@ -1,99 +1,62 @@
-import type { HostConfig } from '../scripts/host-config';
+import { defineHost, GBRAIN_RESOLVERS, preambleToolGlossary, sharedRuntimeRoot } from './define-host';
 
-const copilot: HostConfig = {
+// GitHub Copilot CLI (#393). Ported from PR #2323 (@andrey-esipov) with ideas
+// from #396/#487 (@ridermw) and #1852 (@lolisaigao1234); disposition in
+// docs/ADDING_A_HOST.md "GitHub Copilot CLI".
+// On Windows: Git Bash note (#3047).
+const COPILOT_TOOL_GLOSSARY = '**GitHub Copilot tool names:** `AskUserQuestion` means your `ask_user` tool (one question per call: put the decision brief in the question and each option in the choices). `ExitPlanMode` means `exit_plan_mode`; the Agent tool means `task`; the Read tool means `view`; the Skill tool means `skill`. Copilot has no `mcp__*__AskUserQuestion` variant. **On Windows:** run each bash block in Git for Windows Bash by its full path (usually `C:\\Program Files\\Git\\bin\\bash.exe`; bare `bash` can start WSL instead). Never translate a block into PowerShell, and never run an extensionless gstack helper from PowerShell directly: Windows opens an app picker instead of running it.';
+
+const copilot = defineHost({
   name: 'copilot',
   displayName: 'GitHub Copilot CLI',
-  cliCommand: 'copilot',
-  cliAliases: [],
-  // Upstream v1.75.0.0 made defaultModel a required, validated HostConfig field.
-  // This config is a raw object literal rather than a defineHost() call, so it
-  // never picks up defineHost's 'claude' default — it has to be stated here.
-  // Copilot CLI is Claude-backed (the same reason /claude is in skipSkills).
-  defaultModel: 'claude',
+  tier: 'experimental',
+  capabilities: { toolExecution: true, questions: 'native', planMode: true, delegation: true, browser: true, safetyHooks: 'advisory' },
 
-  globalRoot: '.copilot/skills/gstack',
-  localSkillRoot: '.copilot/skills/gstack',
-  hostSubdir: '.copilot',
-  usesEnvVars: true,
+  localSkillRoot: '.github/skills/gstack',
 
   frontmatter: {
     mode: 'allowlist',
     keepFields: ['name', 'description'],
     descriptionLimit: 1024,
     descriptionLimitBehavior: 'error',
+    conditionalFields: [
+      { if: { sensitive: true }, add: { 'disable-model-invocation': true } },
+    ],
   },
 
   generation: {
     generateMetadata: false,
-    skipSkills: ['codex', 'claude'],
+    skipSkills: ['codex', 'claude-code', 'claude'],
   },
 
+  // Literal ~/.copilot paths (the Cursor model, not Codex's $GSTACK_ROOT) so
+  // skills without the preamble (careful, freeze, gstack-upgrade) still
+  // resolve. .github/skills is Copilot's project skill directory. The runtime
+  // root is not a checkout, so /gstack-upgrade finds the source through
+  // .source-path (written by setup).
   pathRewrites: [
-    { from: '~/.claude/skills/gstack', to: '$GSTACK_ROOT' },
-    { from: '.claude/skills/gstack', to: '.copilot/skills/gstack' },
-    { from: '.claude/skills/review', to: '.copilot/skills/gstack/review' },
-    { from: '.claude/skills', to: '.copilot/skills' },
+    { from: 'if [ -d "$HOME/.claude/skills/gstack/.git" ]', to: 'if _SRC=$(cat "$HOME/.copilot/skills/gstack/.source-path" 2>/dev/null) && [ -n "$_SRC" ] && [ -e "$_SRC/.git" ]' },
+    { from: 'elif [ -d "$HOME/.claude/skills/gstack" ]; then\n  INSTALL_TYPE="vendored-global"\n  INSTALL_DIR="$HOME/.claude/skills/gstack"', to: 'elif _SRC=$(cat "$HOME/.copilot/skills/gstack/.source-path" 2>/dev/null) && [ -n "$_SRC" ] && [ -d "$_SRC" ] && [ ! -e "$_SRC/.git" ]; then\n  INSTALL_TYPE="vendored-global"\n  INSTALL_DIR="$_SRC"' },
+    { from: 'INSTALL_DIR="$HOME/.claude/skills/gstack"', to: 'INSTALL_DIR="$_SRC"' },
+    { from: '${HOME}/.claude/skills/gstack', to: '${HOME}/.copilot/skills/gstack' },
+    { from: '$HOME/.claude/skills/gstack', to: '$HOME/.copilot/skills/gstack' },
+    { from: '~/.claude/skills/gstack', to: '~/.copilot/skills/gstack' },
+    { from: '.claude/skills/review', to: '.github/skills/gstack/review' },
+    { from: '.claude/skills/gstack', to: '.github/skills/gstack' },
+    { from: '.claude/skills', to: '.github/skills' },
   ],
   toolRewrites: {
-    'use the Bash tool': 'use the bash tool',
+    ...preambleToolGlossary(COPILOT_TOOL_GLOSSARY),
     'use the Write tool': 'use apply_patch',
-    'use the Read tool': 'use the view tool',
     'use the Edit tool': 'use apply_patch',
-    'use the Agent tool': 'use the task tool',
     'use the Grep tool': 'use the rg tool',
     'use the Glob tool': 'use the glob tool',
-    'the Bash tool': 'the bash tool',
-    'the Write tool': 'apply_patch',
-    'the Read tool': 'the view tool',
-    'the Edit tool': 'apply_patch',
-    'the Agent tool': 'the task tool',
-    'the Grep tool': 'the rg tool',
-    'the Glob tool': 'the glob tool',
-    AskUserQuestion: 'ask_user',
     WebSearch: 'web_search',
   },
-  textRewrites: {
-    'Generated with [Claude Code](https://claude.com/claude-code)': 'Generated with [GitHub Copilot CLI](https://github.com/features/copilot)',
-    'Claude Code': 'GitHub Copilot CLI',
-  },
 
-  suppressedResolvers: ['GBRAIN_CONTEXT_LOAD', 'GBRAIN_SAVE_RESULTS'],
-
-  // Structural-only: rewrites the Codex-CLI bash blocks autoplan/spec hardcode (not placeholder-
-  // based, so the resolver intercept can't reach them) into the native multi-model panel. Keeps
-  // upstream Codex prose verbatim for mergeability. Copilot-only.
-  adapter: 'scripts/host-adapters/copilot-adapter.ts',
-
-  runtimeRoot: {
-    globalSymlinks: [
-      'bin',
-      // bin/gstack-{learnings,question,telemetry}-log import `$SCRIPT_DIR/../lib/*.ts`.
-      // SCRIPT_DIR is resolved logically (cd+pwd, no -P), so it stays inside this runtime
-      // root — without lib/ here those imports die with "Cannot find module".
-      'lib',
-      'browse/dist',
-      'browse/bin',
-      'design/dist',
-      'make-pdf/dist',
-      'gstack-upgrade',
-      'ETHOS.md',
-      'review/specialists',
-      'qa/templates',
-      'qa/references',
-      'plan-devex-review/dx-hall-of-fame.md',
-    ],
-    globalFiles: {
-      'review': ['checklist.md', 'design-checklist.md', 'greptile-triage.md', 'TODOS-format.md'],
-    },
-  },
-
-  install: {
-    prefixable: false,
-    linkingStrategy: 'symlink-generated',
-  },
-
+  suppressedResolvers: [...GBRAIN_RESOLVERS],
+  runtimeRoot: sharedRuntimeRoot(['scripts']),
   coAuthorTrailer: 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>',
-  learningsMode: 'basic',
-};
+});
 
 export default copilot;

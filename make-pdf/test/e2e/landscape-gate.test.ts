@@ -10,10 +10,10 @@
  *   - wide mermaid sequence diagram          → promotes (provenance automatic)
  *   - wide mermaid with page=portrait fence  → MUST stay portrait (veto)
  *
- * Also runs the --toc combo: Paged.js isn't shipped in v1 (TOC renders
- * without page numbers, browse falls through after 3s), so named-page
- * landscape must survive a --toc run unchanged. If Paged.js ever lands and
- * re-paginates, this is the test that catches the interaction.
+ * Also runs the --toc combo: --toc prints until the TOC's page numbers match
+ * the layout (make-pdf/src/toc-pages.ts), so named-page landscape must
+ * survive those repeated prints unchanged. toc-gate.test.ts owns the page
+ * numbers themselves.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -22,18 +22,19 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { resolvePopplerTool } from "../../src/pdftotext";
+import { browserAvailable, NO_BROWSER_REASON } from "../../../test/helpers/browser-available";
 
 const FIXTURE = path.resolve(__dirname, "../fixtures/landscape-gate.md");
 const ROOT = path.resolve(__dirname, "../../..");
 const PDF_BIN = path.join(ROOT, "make-pdf/dist/pdf");
-const BROWSE_BIN = path.join(ROOT, "browse/dist/browse");
 const BUNDLE = path.join(ROOT, "lib/diagram-render/dist/diagram-render.html");
 
 const CHILD_TIMEOUT_MS = 60_000;
 
 function prerequisitesAvailable(): { ok: true } | { ok: false; reason: string } {
   if (!fs.existsSync(PDF_BIN)) return { ok: false, reason: `make-pdf binary missing (${PDF_BIN}). Run bun run build.` };
-  if (!fs.existsSync(BROWSE_BIN)) return { ok: false, reason: `browse binary missing (${BROWSE_BIN}).` };
+  // Aside (macOS) or gstack's own browse binary (what CI builds) — a skip only when neither exists.
+  if (!browserAvailable()) return { ok: false, reason: NO_BROWSER_REASON };
   if (!fs.existsSync(BUNDLE)) return { ok: false, reason: `diagram-render bundle missing (${BUNDLE}).` };
   if (!fs.existsSync(FIXTURE)) return { ok: false, reason: `fixture missing (${FIXTURE}).` };
   if (!resolvePopplerTool("pdfinfo")) return { ok: false, reason: "pdfinfo not found (install poppler-utils)." };
@@ -66,7 +67,6 @@ const isLandscape = (b: PageBox) => b.width > b.height;
 function generate(args: string[], outputPdf: string): void {
   execFileSync(PDF_BIN, ["generate", FIXTURE, outputPdf, "--quiet", ...args], {
     encoding: "utf8",
-    env: { ...process.env, BROWSE_BIN },
     stdio: ["ignore", "pipe", "pipe"],
     timeout: CHILD_TIMEOUT_MS,
   });
@@ -75,12 +75,13 @@ function generate(args: string[], outputPdf: string): void {
 describe("landscape promotion gate", () => {
   const avail = prerequisitesAvailable();
 
-  test.skipIf(!avail.ok)("exactly the promoted blocks get landscape pages", () => {
+  for (const style of ["swiss", "plain"]) {
+  test.skipIf(!avail.ok)(`${style}: exactly the promoted blocks get landscape pages`, () => {
     if (!avail.ok) return;
     const workDir = fs.mkdtempSync("/tmp/make-pdf-landscape-gate-");
     const outputPdf = path.join(workDir, "out.pdf");
     try {
-      generate([], outputPdf);
+      generate(["--style", style], outputPdf);
       const boxes = pageBoxes(outputPdf);
       const landscape = boxes.filter(isLandscape);
       const portrait = boxes.filter((b) => !isLandscape(b));
@@ -113,6 +114,7 @@ describe("landscape promotion gate", () => {
       try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   }, 120000);
+  }
 
   test.skipIf(!avail.ok)("--toc combo: TOC renders and landscape promotion survives", () => {
     if (!avail.ok) return;
@@ -141,13 +143,9 @@ describe("landscape promotion gate", () => {
   }, 120000);
 
   if (!avail.ok) {
-    test("landscape gate prerequisites are present (hard-required in CI)", () => {
-      // Hard-require only where the binary is expected: the make-pdf gate
-      // workflow is macOS-only (path-filtered) and builds dist/pdf first.
-      // The Linux free lane deliberately doesn't build it — warn-skip there.
-      if (process.env.CI && process.platform === 'darwin') {
-        throw new Error(`landscape gate prerequisites missing in CI: ${avail.reason}`);
-      }
+    // A visible skip, never a failure: ci-prereqs.test.ts is the CI tripwire for
+    // the build artifacts + poppler this gate needs; CI prints through the browse binary it builds.
+    test("landscape gate prerequisites are present", () => {
       console.warn(`[skip] ${avail.reason}`);
     });
   }

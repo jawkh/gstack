@@ -1,22 +1,36 @@
-import type { ProviderAdapter, RunOpts, RunResult, AvailabilityCheck } from './types';
+import {
+  type ProviderAdapter,
+  type RunOpts,
+  type RunResult,
+  type AvailabilityCheck,
+} from './types';
 import { estimateCostUsd } from '../pricing';
 import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { resolveClaudeCommand } from '../../../browse/src/claude-bin';
+import { resolveClaudeCommand } from '../../../lib/claude-bin';
+import { resolveEvalModel } from '../../../lib/eval-model';
 
 /**
  * Claude adapter — wraps the `claude` CLI via claude -p.
  *
  * For brevity and to avoid duplicating the full stream-json parser, this adapter
  * uses claude CLI in non-interactive mode (--print) with the simpler JSON output
- * format. If richer event-level metrics are needed (per-tool timing etc.),
- * swap to session-runner's full stream-json parser.
+ * format.
  */
+export interface ClaudeAdapterOptions {
+  /** Child environment for a run; defaults to claudeExecEnvironment over process.env. */
+  environment?: (opts: RunOpts) => Record<string, string>;
+  /** Treat an explicit error or empty `result` envelope as a failed run. */
+  strict?: boolean;
+}
+
 export class ClaudeAdapter implements ProviderAdapter {
   readonly name = 'claude';
   readonly family = 'claude' as const;
+
+  constructor(private readonly options: ClaudeAdapterOptions = {}) {}
 
   async available(): Promise<AvailabilityCheck> {
     // Binary on PATH (or GSTACK_CLAUDE_BIN override). Routes through the shared
@@ -35,7 +49,7 @@ export class ClaudeAdapter implements ProviderAdapter {
     // not-found reason rather than throwing.
     const credsPath = path.join(os.homedir(), '.claude', '.credentials.json');
     const hasCreds = fs.existsSync(credsPath);
-    const hasKey = !!process.env.ANTHROPIC_API_KEY;
+    const hasKey = !!(process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_CODE_OAUTH_TOKEN);
     let hasKeychain = false;
     if (!hasCreds && !hasKey && process.platform === 'darwin') {
       try {
@@ -60,9 +74,9 @@ export class ClaudeAdapter implements ProviderAdapter {
     if (!resolved) {
       throw new Error('claude CLI not resolvable (set GSTACK_CLAUDE_BIN or install)');
     }
-    const args = [...resolved.argsPrefix, '-p', '--output-format', 'json'];
-    if (opts.model) args.push('--model', opts.model);
-    if (opts.extraArgs) args.push(...opts.extraArgs);
+    const model = opts.model ?? process.env.EVALS_MODEL ?? resolveEvalModel('capture');
+    const args = claudeExecArgs(opts, model, resolved.argsPrefix);
+    const env = this.options.environment ? this.options.environment(opts) : claudeExecEnvironment(process.env);
 
     try {
       const out = execFileSync(resolved.command, args, {
@@ -73,62 +87,28 @@ export class ClaudeAdapter implements ProviderAdapter {
         maxBuffer: 32 * 1024 * 1024,
         // Default GSTACK_HEADLESS=1 so a benchmark run classifies as headless (an
         // AskUserQuestion failure BLOCKs rather than emitting unanswerable prose).
-        env: { ...process.env, GSTACK_HEADLESS: '1' },
+        env,
       });
-      const parsed = this.parseOutput(out);
-      return {
-        output: parsed.output,
-        tokens: parsed.tokens,
-        durationMs: Date.now() - start,
-        toolCalls: parsed.toolCalls,
-        modelUsed: parsed.modelUsed || opts.model || 'claude-opus-4-7',
-      };
+      return resultFromClaudeOutput(out,{model,durationMs:Date.now()-start,producer:!!this.options.strict});
     } catch (err: unknown) {
       const durationMs = Date.now() - start;
       const e = err as { code?: string; stderr?: Buffer; signal?: string; message?: string };
       const stderr = e.stderr?.toString() ?? '';
       if (e.signal === 'SIGTERM' || e.code === 'ETIMEDOUT') {
-        return this.emptyResult(durationMs, { code: 'timeout', reason: `exceeded ${opts.timeoutMs}ms` }, opts.model);
+        return this.emptyResult(durationMs, { code: 'timeout', reason: `exceeded ${opts.timeoutMs}ms` }, model);
       }
       if (/unauthorized|auth|login/i.test(stderr)) {
-        return this.emptyResult(durationMs, { code: 'auth', reason: stderr.slice(0, 400) }, opts.model);
+        return this.emptyResult(durationMs, { code: 'auth', reason: stderr.slice(0, 400) }, model);
       }
       if (/rate[- ]?limit|429/i.test(stderr)) {
-        return this.emptyResult(durationMs, { code: 'rate_limit', reason: stderr.slice(0, 400) }, opts.model);
+        return this.emptyResult(durationMs, { code: 'rate_limit', reason: stderr.slice(0, 400) }, model);
       }
-      return this.emptyResult(durationMs, { code: 'unknown', reason: (e.message ?? stderr ?? 'unknown').slice(0, 400) }, opts.model);
+      return this.emptyResult(durationMs, { code: 'unknown', reason: (e.message ?? stderr ?? 'unknown').slice(0, 400) }, model);
     }
   }
 
   estimateCost(tokens: { input: number; output: number; cached?: number }, model?: string): number {
-    return estimateCostUsd(tokens, model ?? 'claude-opus-4-7');
-  }
-
-  /**
-   * Parse claude -p --output-format json output. Shape (as of 2026-04):
-   *   { type: "result", result: "<assistant text>", usage: { input_tokens, output_tokens, ... },
-   *     num_turns, session_id, ... }
-   * Older formats may differ — adapter is best-effort.
-   */
-  private parseOutput(raw: string): { output: string; tokens: { input: number; output: number; cached?: number }; toolCalls: number; modelUsed?: string } {
-    try {
-      const obj = JSON.parse(raw);
-      const result = typeof obj.result === 'string' ? obj.result : String(obj.result ?? '');
-      const u = obj.usage ?? {};
-      return {
-        output: result,
-        tokens: {
-          input: u.input_tokens ?? 0,
-          output: u.output_tokens ?? 0,
-          cached: u.cache_read_input_tokens,
-        },
-        toolCalls: obj.num_turns ?? 0,
-        modelUsed: obj.model,
-      };
-    } catch {
-      // Non-JSON output: treat as plain text.
-      return { output: raw, tokens: { input: 0, output: 0 }, toolCalls: 0 };
-    }
+    return estimateCostUsd(tokens, model ?? resolveEvalModel('capture'));
   }
 
   private emptyResult(durationMs: number, error: RunResult['error'], model?: string): RunResult {
@@ -137,8 +117,33 @@ export class ClaudeAdapter implements ProviderAdapter {
       tokens: { input: 0, output: 0 },
       durationMs,
       toolCalls: 0,
-      modelUsed: model ?? 'claude-opus-4-7',
+      modelUsed: model ?? resolveEvalModel('capture'),
       error,
     };
   }
+}
+
+/** Map Claude JSON output; strict callers require the documented nonblank `result` envelope. */
+export function resultFromClaudeOutput(raw:string,opts:{model?:string;durationMs?:number;producer?:boolean}={}):RunResult{
+  const durationMs=opts.durationMs??0,defaultModel=opts.model??resolveEvalModel('capture');
+  try{
+    const obj=JSON.parse(raw),explicitError=obj?.is_error===true||(typeof obj?.subtype==='string'&&obj.subtype!=='success'),validResult=!explicitError&&typeof obj?.result==='string'&&obj.result.trim().length>0;
+    if(opts.producer&&!validResult)return{output:'',tokens:{input:0,output:0},durationMs,toolCalls:0,modelUsed:typeof obj?.model==='string'&&obj.model?obj.model:defaultModel,error:{code:'unknown',reason:'empty or invalid output from claude CLI (exit 0)'}};
+    const output=typeof obj?.result==='string'?obj.result:String(obj?.result??''),usage=obj?.usage??{};
+    const modelsBilled=obj?.modelUsage&&typeof obj.modelUsage==='object'?Object.keys(obj.modelUsage):undefined;
+    return{output,tokens:{input:usage.input_tokens??0,output:usage.output_tokens??0,cached:usage.cache_read_input_tokens,cacheWrite:usage.cache_creation_input_tokens},durationMs,toolCalls:obj?.num_turns??0,modelUsed:typeof obj?.model==='string'&&obj.model?obj.model:defaultModel,...(modelsBilled?{modelsBilled}:{})};
+  }catch{
+    if(opts.producer)return{output:'',tokens:{input:0,output:0},durationMs,toolCalls:0,modelUsed:defaultModel,error:{code:'unknown',reason:'empty or invalid output from claude CLI (exit 0)'}};
+    return{output:raw,tokens:{input:0,output:0},durationMs,toolCalls:0,modelUsed:defaultModel};
+  }
+}
+
+export function claudeExecArgs(opts: RunOpts, model: string, argsPrefix: readonly string[] = []): string[] {
+  const args = [...argsPrefix, '-p', '--output-format', 'json', '--model', model];
+  if (opts.extraArgs) args.push(...opts.extraArgs);
+  return args;
+}
+
+export function claudeExecEnvironment(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return { ...source, GSTACK_HEADLESS: '1' } as Record<string, string>;
 }

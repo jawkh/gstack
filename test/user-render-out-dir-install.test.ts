@@ -14,6 +14,7 @@
  */
 import { describe, test, expect } from 'bun:test';
 import { spawnSync } from 'child_process';
+import { runBashScript } from './helpers/bash-script';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -86,7 +87,7 @@ describe(':user render targets the out-dir, never the checkout (#2569)', () => {
           extractFn(src, '_swap_in_render'),
           `_swap_in_render "${live}" "${fresh}"`,
         ].join('\n');
-        const r = spawnSync('bash', ['-c', script], { encoding: 'utf-8', timeout: 15_000 });
+        const r = runBashScript(script, { timeout: 15_000 });
         expect(r.status).toBe(0);
         // Live dir now serves the fresh render at the SAME path (links into
         // it stay valid), tmp and .old are gone.
@@ -126,7 +127,7 @@ describe(':user render targets the out-dir, never the checkout (#2569)', () => {
         '  echo "render failed — previous render left in place" >&2',
         'fi',
       ].join('\n');
-      const r = spawnSync('bash', ['-c', script], { encoding: 'utf-8', timeout: 15_000 });
+      const r = runBashScript(script, { timeout: 15_000 });
       expect(r.status).toBe(0);
       expect(fs.readFileSync(path.join(live, 'ship', 'SKILL.md'), 'utf-8')).toBe('previous-render\n');
       // The installed symlink still resolves — the skill set did not vanish.
@@ -139,7 +140,71 @@ describe(':user render targets the out-dir, never the checkout (#2569)', () => {
 
   test('gstack-relink prefers the render dir when a rendered SKILL.md exists', () => {
     expect(RELINK_SRC).toContain('render/claude');
-    expect(RELINK_SRC).toContain('[ -f "$RENDER_DIR/$skill/SKILL.md" ] && skill_md_src="$RENDER_DIR/$skill/SKILL.md"');
+    expect(RELINK_SRC).toContain('! gstack_render_serves "$RENDER_DIR" "$skill" || skill_md_src="$RENDER_DIR/$skill/SKILL.md"');
+  });
+});
+
+// Value: protects=with skill_prefix=true every rendered Claude skill keeps its gstack-<name> after a re-render, because each path that swaps a fresh
+// render into a live render dir runs gstack-patch-names on it first; fails_when=a render path (setup's gbrain branch, gstack-config gbrain-refresh,
+// gstack_claude_render_plain) swaps in the generator's unprefixed name: fields, the #4413 symptom; why_new=#2738 patched the render only from
+// gstack-relink, which setup runs before these renders; seam=none; no_claim=the scan pins the call order, not each path's end-to-end behavior
+describe('skill_prefix survives every Claude re-render (#4413)', () => {
+  const RENDER_HELPER = path.join(ROOT, 'bin', 'gstack-render-claude.sh');
+
+  test('every render swap is preceded by gstack-patch-names on the same temp dir', () => {
+    const sources: Array<[string, string]> = [
+      ['setup', SETUP_SRC],
+      ['bin/gstack-config', CONFIG_SRC],
+      ['bin/gstack-render-claude.sh', fs.readFileSync(RENDER_HELPER, 'utf-8')],
+    ];
+    let swaps = 0;
+    for (const [rel, src] of sources) {
+      const lines = src.split('\n');
+      lines.forEach((line, i) => {
+        const m = /^\s*_swap_in_render "([^"]+)" "([^"]+)"/.exec(line);
+        if (!m) return;
+        swaps++;
+        const before = lines.slice(Math.max(0, i - 30), i).join('\n');
+        expect(before, `${rel}:${i + 1} swaps ${m[2]} in without gstack-patch-names`).toContain(`gstack-patch-names" "${m[2]}"`);
+      });
+    }
+    expect(swaps).toBe(4);
+  });
+
+  function renderPlain(prefix: string) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-render-prefix-'));
+    try {
+      const state = path.join(tmp, 'state');
+      fs.mkdirSync(state, { recursive: true });
+      fs.writeFileSync(path.join(state, 'config.yaml'), `skill_prefix: ${prefix}\n`);
+      const render = path.join(tmp, 'render', 'claude');
+      const script = [
+        'set -euo pipefail',
+        `. ${JSON.stringify(RENDER_HELPER)}`,
+        extractFn(SETUP_SRC, '_swap_in_render'),
+        'bun_cmd() {',
+        '  local out="" prev=""',
+        '  for a in "$@"; do [ "$prev" = --out-dir ] && out="$a"; prev="$a"; done',
+        '  mkdir -p "$out/retro" "$out/gstack-upgrade"',
+        `  printf -- '---\\nname: gstack\\n---\\n' > "$out/SKILL.md"`,
+        `  printf -- '---\\nname: retro\\n---\\n' > "$out/retro/SKILL.md"`,
+        `  printf -- '---\\nname: gstack-upgrade\\n---\\n' > "$out/gstack-upgrade/SKILL.md"`,
+        '}',
+        '_GSTACK_OVERLAY=claude',
+        `gstack_claude_render_plain ${JSON.stringify(tmp)} ${JSON.stringify(render)}`,
+      ].join('\n');
+      const r = runBashScript(script, { timeout: 30_000, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: tmp, GSTACK_STATE_ROOT: state } });
+      expect(r.status, r.stderr).toBe(0);
+      const name = (rel: string) => /^name: (.*)$/m.exec(fs.readFileSync(path.join(render, rel), 'utf-8'))?.[1];
+      return { root: name('SKILL.md'), retro: name('retro/SKILL.md'), upgrade: name('gstack-upgrade/SKILL.md') };
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  test('gstack_claude_render_plain serves prefixed names with skill_prefix true and the generator names with it false', () => {
+    expect(renderPlain('true')).toEqual({ root: 'gstack', retro: 'gstack-retro', upgrade: 'gstack-upgrade' });
+    expect(renderPlain('false')).toEqual({ root: 'gstack', retro: 'retro', upgrade: 'gstack-upgrade' });
   });
 });
 
@@ -172,13 +237,28 @@ describe('link_claude_skill_dirs prefers rendered SKILL.md (behavior)', () => {
         'SKILL_PREFIX=0',
         '_WINDOWS_COPY_NOTE_PRINTED=1',
         `GSTACK_HOME="${home}"`,
+        `GSTACK_STATE_ROOT="${home}"`,
         extractFn(SETUP_SRC, '_link_or_copy'),
         extractFn(SETUP_SRC, '_print_windows_copy_note_once'),
         extractFn(SETUP_SRC, '_link_skill_runtime_assets'),
+        extractFn(SETUP_SRC, '_gstack_link_target_abs'),
+        extractFn(SETUP_SRC, '_gstack_target_is_ours'),
+        extractFn(SETUP_SRC, '_gstack_generated_header'),
+        extractFn(SETUP_SRC, '_claude_entry_owned_strongly'),
+        extractFn(SETUP_SRC, '_claude_entry_is_ours'),
+        extractFn(SETUP_SRC, '_write_owned_marker'),
+        extractFn(SETUP_SRC, '_backup_skill_md'),
+        extractFn(SETUP_SRC, '_cleanup_weak_dir'),
+        extractFn(SETUP_SRC, '_gstack_dir_only_links'),
+        extractFn(SETUP_SRC, '_cleanup_linked_dir'),
+        '_FOREIGN_SKIPPED_ENTRIES=()',
+        '_BACKED_UP_SKILL_MDS=()',
+        `_SKILL_BACKUP_ROOT="${os.tmpdir()}/gstack-harness-backups-${process.pid}"`,
+        `. "${path.join(ROOT, 'bin/gstack-skill-name.sh')}"`,
         extractFn(SETUP_SRC, 'link_claude_skill_dirs'),
         `link_claude_skill_dirs "${src}" "${skills}"`,
       ].join('\n');
-      const r = spawnSync('bash', ['-c', script], { encoding: 'utf-8', timeout: 15_000 });
+      const r = runBashScript(script, { timeout: 15_000 });
       expect(r.status).toBe(0);
 
       expect(fs.readFileSync(path.join(skills, 'alpha', 'SKILL.md'), 'utf-8')).toContain('rendered-alpha');
@@ -193,7 +273,7 @@ describe('link_claude_skill_dirs prefers rendered SKILL.md (behavior)', () => {
 
 describe('migration v1.67.0.0 — legacy in-place render cleanup (F12)', () => {
   function git(cwd: string, ...args: string[]): void {
-    const r = spawnSync('git', args, { cwd, encoding: 'utf-8' });
+    const r = spawnSync('git', args, { cwd, encoding: 'utf-8', timeout: 30_000 });
     if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
   }
 

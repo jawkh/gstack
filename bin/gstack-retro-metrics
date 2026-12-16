@@ -12,7 +12,7 @@
 #
 # Conventions mirror bin/gstack-skill-start:
 #   - Paths resolve $0-relative (works for every host + install layout).
-#   - State paths honor ${GSTACK_HOME:-$HOME/.gstack}.
+#   - State paths honor the shared state root (bin/gstack-paths).
 #   - Error style: per-line `|| true`, never `set -e` — a mid-script failure
 #     must not drop later METRIC lines.
 #   - No heredocs (nothing to BASH_COMPAT-guard; see
@@ -20,7 +20,7 @@
 #
 # Usage:
 #   gstack-retro-metrics --base <default-branch> --since <git-since-expr> \
-#                        [--until <git-until-expr>]
+#                        [--until <git-until-expr>] [--today <YYYY-MM-DD>]
 #
 #   --base   the detected default branch (from BASE_BRANCH_DETECT). The script
 #            prefers origin/<base>, falls back to the local <base> (local-only
@@ -28,15 +28,36 @@
 #   --since  midnight-aligned ISO date ("2026-03-11T00:00:00") or a relative
 #            expression ("24 hours ago"). Default: "7 days ago".
 #   --until  optional window end (compare mode's prior window).
+#   --today  optional session date ("YYYY-MM-DD") when fetch succeeded; sets a
+#            local-midnight lower bound for 48h follow-up settlement.
+#
+#   gstack-retro-metrics --history [--next <YYYY-MM-DD>]
+#
+#   Retro history for this project (#3749): prints RETRO_HISTORY_DIR (the
+#   state root's projects/<slug>/retros, shared by every worktree of the
+#   repository) and one RETRO_PRIOR line per snapshot, newest first. Moves any
+#   legacy .context/retros/*.json from this worktree and the main checkout
+#   into it first: a copy identical to a stored snapshot of the same date
+#   collapses, a same-name snapshot that differs takes the next free number
+#   for its date, and a .context/retros that resolves outside its worktree
+#   is left alone. --next <YYYY-MM-DD> also reserves the next unused
+#   <date>-<n>.json (written as {} so a concurrent run cannot take it) and
+#   prints it as RETRO_FILE.
+
+GSTACK_BUN_CONFIG=/dev/null; case "${OSTYPE:-}" in msys*|cygwin*) if command -v cygpath >/dev/null 2>&1; then GSTACK_BUN_CONFIG=NUL; fi ;; esac
 
 BASE=""
 SINCE="7 days ago"
 UNTIL=""
+TODAY=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --base)  BASE="$2"; shift 2 ;;
-    --since) SINCE="$2"; shift 2 ;;
-    --until) UNTIL="$2"; shift 2 ;;
+    --base)  BASE="$2"; shift 2 || break ;;
+    --since) SINCE="$2"; shift 2 || break ;;
+    --until) UNTIL="$2"; shift 2 || break ;;
+    --today) TODAY="$2"; shift 2 || break ;;
+    --history) HISTORY=1; shift ;;
+    --next)  NEXT_DATE="$2"; shift 2 || break ;;
     *) shift ;;
   esac
 done
@@ -45,7 +66,65 @@ done
 # sibling-bin call must go through $_BIN, never bare PATH lookup).
 _SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
 _BIN="$_SCRIPT_DIR"
-_GH="${GSTACK_HOME:-$HOME/.gstack}"
+. "$(dirname "$0")/gstack-state-root.sh" 2>/dev/null || { echo "$0: cannot resolve the gstack state root: $(dirname "$0")/gstack-state-root.sh is missing. fix: reinstall with ./setup or /gstack-upgrade (docs/state-root.md)" >&2; exit 1; }
+gstack_state_root_select
+_GH="$_gstack_sr_root"
+
+if [ -n "${HISTORY:-}" ]; then
+  _SLUG=$("$_BIN/gstack-slug" --get SLUG 2>/dev/null || true)
+  if [ -z "$_SLUG" ]; then
+    echo "RETRO_HISTORY_ERROR: could not resolve the project slug (gstack-slug failed). fix: reinstall with ./setup or /gstack-upgrade"
+    exit 0
+  fi
+  _HD="$_GH/projects/$_SLUG/retros"
+  mkdir -p "$_HD" || { echo "RETRO_HISTORY_ERROR: cannot create $_HD"; exit 0; }
+  if [ -n "${NEXT_DATE:-}" ]; then
+    case "$NEXT_DATE" in
+      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+      *) echo "RETRO_HISTORY_ERROR: --next takes a YYYY-MM-DD date, got '$NEXT_DATE'"; exit 0 ;;
+    esac
+  fi
+  _HDR=$(cd -P "$_HD" && pwd)
+  _TOP=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  _MAIN=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
+  _MOVED=0
+  for _TREE in "$_TOP" "$_MAIN"; do
+    [ -n "$_TREE" ] && [ -d "$_TREE/.context/retros" ] || continue
+    _SRC=$(cd -P "$_TREE/.context/retros" 2>/dev/null && pwd) || continue
+    _TR=$(cd -P "$_TREE" 2>/dev/null && pwd) || continue
+    case "$_SRC" in "$_TR"/*) ;; *) continue ;; esac
+    [ "$_SRC" != "$_HDR" ] || continue
+    for _F in "$_SRC"/*.json; do
+      [ -f "$_F" ] && [ ! -L "$_F" ] || continue
+      _B=$(basename "$_F")
+      _DUP=""
+      for _E in "$_HD/$_B" "$_HD/${_B%-*}"-*.json; do
+        [ -f "$_E" ] && cmp -s "$_F" "$_E" && { _DUP=1; break; }
+      done
+      if [ -n "$_DUP" ]; then rm -f "$_F"; continue; fi
+      _DEST="$_HD/$_B"
+      _N=1
+      while [ -e "$_F" ] && [ "$_N" -le 1000 ]; do
+        [ -e "$_DEST" ] || mv -n "$_F" "$_DEST" 2>/dev/null
+        [ -e "$_F" ] || { _MOVED=$((_MOVED + 1)); break; }
+        _N=$((_N + 1)); _DEST="$_HD/${_B%-*}-$_N.json"
+      done
+    done
+    rmdir "$_TREE/.context/retros" 2>/dev/null || true
+  done
+  echo "RETRO_HISTORY_DIR: $_HD"
+  [ "$_MOVED" -gt 0 ] && echo "RETRO_HISTORY_MIGRATED: $_MOVED from .context/retros"
+  ls -t "$_HD"/*.json 2>/dev/null | sed 's/^/RETRO_PRIOR: /'
+  if [ -n "${NEXT_DATE:-}" ]; then
+    _N=1
+    until ( set -C; printf '{}\n' > "$_HD/$NEXT_DATE-$_N.json" ) 2>/dev/null; do
+      _N=$((_N + 1))
+      [ "$_N" -le 1000 ] || { echo "RETRO_HISTORY_ERROR: cannot reserve a snapshot file in $_HD"; exit 0; }
+    done
+    echo "RETRO_FILE: $_HD/$NEXT_DATE-$_N.json"
+  fi
+  exit 0
+fi
 
 echo "RETRO_METRICS_PROTO: 1"
 
@@ -103,11 +182,28 @@ _U=""
 # Emits COMMIT: lines (newest first, capped) plus every aggregate. Subjects may
 # contain '|', so fields are re-joined from index 6 on. Test-file detection is
 # the union of the historical patterns (dir-based test/|spec/|__tests__/ and
-# suffix-based .test./.spec./_test./_spec.).
+# suffix-based .test./.spec./_test./_spec.) plus the conventions other
+# languages name tests by: SwiftPM/XCTest Tests/ dirs and FooTests.swift,
+# pytest/minitest test_*.py|rb, Terraform *.tftest.hcl and Bats *.bats.
+# Generated output is skipped entirely and prose is never a test (#2812,
+# #2809, #2037).
 git log "$REF" "$_S" ${_U:+"$_U"} --date=format-local:'%Y-%m-%d %H:%M' \
     --format='C|%h|%aN|%at|%ad|%s' --numstat 2>/dev/null | awk '
+  # Generated output is not authored code: a committed build directory would
+  # dominate FOCUS_SCORE and count its Test/ subdirs as test LOC.
+  function is_generated(p) {
+    return (p ~ /(^|\/)(\.build|build|dist|out|target|vendor|node_modules|DerivedData|\.next|\.nuxt|__pycache__|coverage)\//)
+  }
+  # "spec" is overloaded: spec/ is RSpec, docs/.../specs/*.md are written specifications.
+  function is_prose(p) {
+    return (p ~ /\.(md|mdx|markdown|txt|rst|adoc)$/) || (p ~ /(^|\/)(docs?|documentation)\//)
+  }
   function is_test(p) {
-    return (p ~ /(^|\/)(tests?|spec|__tests__)\//) || (p ~ /(\.(test|spec)\.|_test\.|_spec\.)/)
+    # engine sidecars (Godot .uid/.import, Unity .meta) sit beside test files but are metadata
+    if (is_prose(p) || p ~ /\.(uid|import|meta)$/) return 0
+    return (p ~ /(^|\/)([Tt]ests?|[Ss]pecs?|__tests__)\//) || (p ~ /(\.(test|spec)\.|_test\.|_spec\.)/) \
+      || (p ~ /[A-Za-z0-9]([Tt]ests?|[Ss]pecs?)\.[A-Za-z0-9]+$/) || (p ~ /(^|\/)test_[^\/]*\.(py|rb)$/) \
+      || (p ~ /(\.tftest\.hcl|\.bats)$/)
   }
   function type_of(s) {
     if (s ~ /^Merge /) return "merge"
@@ -161,13 +257,14 @@ git log "$REF" "$_S" ${_U:+"$_U"} --date=format-local:'%Y-%m-%d %H:%M' \
     next
   }
   /^[0-9-]+\t/ {
+    if (is_generated($3)) next
     if ($1 != "-") cins += $1; if ($2 != "-") cdel += $2
     if ($1 != "-" && is_test($3)) ctins += $1
     cfiles++
     filecount[$3]++
     d = ($3 ~ /\//) ? substr($3, 1, index($3, "/") - 1) "/" : "(root)"
     dircount[d]++; adir[author "|" d]++
-    if ($3 ~ /(\.(test|spec)\.|_test\.|_spec\.)/) testfiles[$3] = 1
+    if (is_test($3)) testfiles[$3] = 1
   }
   END {
     flush()
@@ -297,11 +394,25 @@ echo "PRS_REFERENCED: $(printf '%s' "$_PRS" | wc -w | tr -d ' ')"
 [ -n "$_PRS" ] && echo "PR_REFS: $_PRS" || true
 
 # ── Test health (repo-wide + window) ─────────────────────────────────────────
-# Deliberately suffix-only (narrower than is_test's dir-based patterns): the
-# repo-wide census counts conventional test FILES; is_test additionally counts
-# dir-homed helpers toward test-insertion ratios.
-_TF_TOTAL=$(git ls-files 2>/dev/null | grep -cE '(\.test\.|\.spec\.|_test\.|_spec\.)' || true)
+# Deliberately filename-convention-only (narrower than is_test's dir-based
+# patterns): the repo-wide census counts conventional test FILES; is_test
+# additionally counts dir-homed helpers toward test-insertion ratios. Same
+# conventions as is_test's filename forms; generated output never counts.
+_TF_TOTAL=$(git ls-files 2>/dev/null \
+  | grep -vE '(^|/)(\.build|build|dist|out|target|vendor|node_modules|DerivedData|\.next|\.nuxt|__pycache__|coverage)/' \
+  | grep -cE '(\.test\.|\.spec\.|_test\.|_spec\.|[A-Za-z0-9](Tests?|Specs?)\.[A-Za-z0-9]+$|(^|/)test_[^/]*\.(py|rb)$|\.tftest\.hcl$|\.bats$)' || true)
 case "$_TF_TOTAL" in ''|*[!0-9]*) _TF_TOTAL=0 ;; esac
+# A repo whose tests follow no filename convention (a Godot tests/run.gd) would
+# read 0: fall back to code files under a test dir, minus prose and engine
+# sidecars (.uid/.import/.meta).
+if [ "$_TF_TOTAL" = 0 ]; then
+  _TF_TOTAL=$(git ls-files 2>/dev/null \
+    | grep -vE '(^|/)(\.build|build|dist|out|target|vendor|node_modules|DerivedData|\.next|\.nuxt|__pycache__|coverage)/' \
+    | grep -E '(^|/)([Tt]ests?|[Ss]pecs?|__tests__)/' \
+    | grep -vE '(^|/)(docs?|documentation)/|\.(md|mdx|markdown|txt|rst|adoc|uid|import|meta)$' \
+    | grep -c . || true)
+  case "$_TF_TOTAL" in ''|*[!0-9]*) _TF_TOTAL=0 ;; esac
+fi
 echo "TEST_FILES_TOTAL: $_TF_TOTAL"
 _REG=$(git log "$REF" "$_S" ${_U:+"$_U"} --oneline --grep="test(qa):" --grep="test(design):" --grep="test: coverage" 2>/dev/null || true)
 if [ -n "$_REG" ]; then
@@ -329,7 +440,9 @@ fi
 # ── Streaks: consecutive commit days, full history (Step 11) ─────────────────
 # Anchored at the NEWEST commit date on the ref — the prose compares the anchor
 # against the session-reminder "today" (never the system clock) to decide
-# whether the streak is live or broken.
+# whether the streak is live or broken. git log walks in committer-date order
+# while streaks count author dates, so sort unique YYYY-MM-DD dates newest-first
+# before walking consecutive days (rebased/cherry-picked commits keep older %ad).
 _streak_awk='
   function jdn(y, m, d) {
     a = int((14 - m) / 12); yy = y + 4800 - a; mm = m + 12 * a - 3
@@ -343,18 +456,85 @@ _streak_awk='
   }
   END { if (NR > 0) printf "%d days (anchor %s)\n", streak, anchor; else print "0 days (no commits)" }
 '
-_TEAM_STREAK=$(git log "$REF" --date=format-local:'%Y-%m-%d' --format='%ad' 2>/dev/null | awk '!seen[$0]++' | awk "$_streak_awk" || true)
+_TEAM_STREAK=$(git log "$REF" --date=format-local:'%Y-%m-%d' --format='%ad' 2>/dev/null | LC_ALL=C sort -ru | awk "$_streak_awk" || true)
 echo "TEAM_STREAK: ${_TEAM_STREAK:-0 days (no commits)}"
 if [ -n "$_USER_NAME" ]; then
-  _USER_STREAK=$(git log "$REF" --author="$_USER_NAME" --date=format-local:'%Y-%m-%d' --format='%ad' 2>/dev/null | awk '!seen[$0]++' | awk "$_streak_awk" || true)
+  _USER_STREAK=$(git log "$REF" --author="$_USER_NAME" --date=format-local:'%Y-%m-%d' --format='%ad' 2>/dev/null | LC_ALL=C sort -ru | awk "$_streak_awk" || true)
   echo "USER_STREAK: ${_USER_STREAK:-0 days (no commits)}"
 fi
 
 # ── Aux inputs (presence only — the model Reads what exists) ─────────────────
 [ -f "$_GH/retro-context.md" ]            && echo "RETRO_CONTEXT: present ($_GH/retro-context.md)"            || echo "RETRO_CONTEXT: absent"
 [ -f "$_GH/greptile-history.md" ]         && echo "GREPTILE_HISTORY: present ($_GH/greptile-history.md)"      || echo "GREPTILE_HISTORY: absent"
+[ -f "$_GH/review-bot-history.md" ]       && echo "REVIEW_BOT_HISTORY: present ($_GH/review-bot-history.md)"  || echo "REVIEW_BOT_HISTORY: absent"
 [ -f "TODOS.md" ]                         && echo "TODOS_FILE: present (TODOS.md)"                            || echo "TODOS_FILE: absent"
 [ -f "$_GH/analytics/skill-usage.jsonl" ] && echo "SKILL_USAGE_LOG: present ($_GH/analytics/skill-usage.jsonl)" || echo "SKILL_USAGE_LOG: absent"
 [ -f "$_GH/analytics/eureka.jsonl" ]      && echo "EUREKA_LOG: present ($_GH/analytics/eureka.jsonl)"         || echo "EUREKA_LOG: absent"
+
+# ── Friction by skill (this project's timeline + question log) ──────────────
+# lib/retro-friction.ts does the counting; the window bounds come from git's own
+# date parser so they match the commit queries above. Any failure prints
+# FRICTION: unavailable and the script still reaches RETRO_METRICS_END.
+_FR_SLUG=$("$_BIN/gstack-slug" --get SLUG 2>/dev/null || true)
+_FR_SINCE=$(git rev-parse "--since=$SINCE" 2>/dev/null | sed -n 's/^--max-age=//p' | head -1)
+_FR_UNTIL=""
+[ -n "$UNTIL" ] && _FR_UNTIL=$(git rev-parse "--until=$UNTIL" 2>/dev/null | sed -n 's/^--min-age=//p' | head -1)
+_FR_QLOG=""
+[ "$("$_BIN/gstack-config" get question_tuning 2>/dev/null)" = "true" ] && _FR_QLOG="$_GH/projects/$_FR_SLUG/question-log.jsonl"
+_FR_LIB="$_SCRIPT_DIR/../lib/retro-friction.ts"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) command -v cygpath >/dev/null 2>&1 && _FR_LIB="$(cygpath -m "$_FR_LIB")" ;;
+esac
+if [ -z "$_FR_SLUG" ]; then
+  echo "FRICTION: unavailable (no project slug)"
+elif [ -z "$_FR_SINCE" ] || { [ -n "$UNTIL" ] && [ -z "$_FR_UNTIL" ]; }; then
+  echo "FRICTION: unavailable (window bounds did not resolve)"
+elif ! command -v bun >/dev/null 2>&1; then
+  echo "FRICTION: unavailable (bun not found)"
+else
+  _FR_OUT=$(bun --no-env-file --config="${GSTACK_BUN_CONFIG:-/dev/null}" "$_FR_LIB" \
+    --timeline "$_GH/projects/$_FR_SLUG/timeline.jsonl" \
+    --questions "$_FR_QLOG" \
+    --since-epoch "$_FR_SINCE" --until-epoch "$_FR_UNTIL" 2>/dev/null) || _FR_OUT=""
+  case "$_FR_OUT" in
+    *FRICTION:*) printf '%s\n' "$_FR_OUT" ;;
+    *) echo "FRICTION: unavailable (friction helper failed)" ;;
+  esac
+fi
+
+# ── Changes worth a second look (explicit linked reverts + 48h follow-ups) ──
+# lib/retro-second-look.ts reuses lib/bug-mine-classify.ts revert patterns and
+# separates verified linked reverts from unlabeled 48h same-file production
+# follow-ups. Any failure prints unavailable and still reaches RETRO_METRICS_END.
+_SL_LIB="$_SCRIPT_DIR/../lib/retro-second-look.ts"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) command -v cygpath >/dev/null 2>&1 && _SL_LIB="$(cygpath -m "$_SL_LIB")" ;;
+esac
+_SL_MIN_OBS=""
+if [ -n "$TODAY" ]; then
+  case "$TODAY" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9])
+      _SL_MIN_OBS=$(git rev-parse "--until=${TODAY}T00:00:00" 2>/dev/null | sed -n 's/^--min-age=//p' | head -1)
+      ;;
+  esac
+fi
+if [ -z "$_FR_SINCE" ] || { [ -n "$UNTIL" ] && [ -z "$_FR_UNTIL" ]; } || { [ -n "$TODAY" ] && [ -z "$_SL_MIN_OBS" ]; }; then
+  echo "SECOND_LOOK_REVERTS: unavailable (window bounds did not resolve)"
+  echo "SECOND_LOOK_FOLLOWUPS_48H: unavailable (window bounds did not resolve)"
+elif ! command -v bun >/dev/null 2>&1; then
+  echo "SECOND_LOOK_REVERTS: unavailable (bun not found)"
+  echo "SECOND_LOOK_FOLLOWUPS_48H: unavailable (bun not found)"
+else
+  _SL_OUT=$(bun --no-env-file --config="${GSTACK_BUN_CONFIG:-/dev/null}" "$_SL_LIB" \
+    --ref "$REF" \
+    --since-epoch "$_FR_SINCE" --until-epoch "$_FR_UNTIL" --min-obs-epoch "$_SL_MIN_OBS" 2>/dev/null) || _SL_OUT=""
+  case "$_SL_OUT" in
+    *SECOND_LOOK_REVERTS:*SECOND_LOOK_FOLLOWUPS_48H:*) printf '%s\n' "$_SL_OUT" ;;
+    *)
+      echo "SECOND_LOOK_REVERTS: unavailable (second-look helper failed)"
+      echo "SECOND_LOOK_FOLLOWUPS_48H: unavailable (second-look helper failed)"
+      ;;
+  esac
+fi
 
 echo "RETRO_METRICS_END: ok"

@@ -34,11 +34,13 @@ const VOICE_ROLES: Record<string, VoiceRole> = {
   },
   ADVERSARIAL_STEP: {
     heading: ctx => `## Step ${ctx.skillName === 'ship' ? '11' : '5.7'}: Adversarial review (multi-model, always-on)`,
-    intro: 'Every diff gets an adversarial pass from diverse models. LOC is not a proxy for risk.',
+    intro: 'Review the diff for material failures, not by line count.',
     framing:
-      'Frame each voice as an attacker + chaos engineer: edge cases, race conditions, security ' +
-      'holes, resource leaks, silent data-corruption paths. No compliments. End each with one ' +
-      '`Recommendation: <action> because <the most exploitable finding>`.',
+      'Ask for a defensive review of edge cases, race conditions, security boundaries, resource leaks, ' +
+      'and silent data corruption. Report fixes and validation, not exploit instructions. ' +
+      'Log one record per source, phase and attempt (each token is consumed once; do not overwrite the parent\'s REVIEW_START). ' +
+      'Apply Fix-First handling at Step 5; do not edit during Step 4.8 and do not start an inner repair loop. ' +
+      'The native pass is required for Step 5.8 completion.',
   },
   CODEX_PLAN_REVIEW: {
     heading: () => '## Outside voice: independent plan review (multi-model)',
@@ -60,6 +62,51 @@ const VOICE_ROLES: Record<string, VoiceRole> = {
 /** The registered placeholders the copilot intercept swaps for native multi-model voices. */
 export const GHCP_VOICE_PLACEHOLDERS = Object.keys(VOICE_ROLES);
 
+export function copilotOutsideReview(kind?: 'review' | 'structured' | 'spec' | 'design-direction'): string {
+  const requiredOutput = kind === 'spec'
+    ? 'Return exactly two nonempty lines: `SCORE: N` (an integer 0-10) and `AMBIGUITIES: ...` (or `NONE`). Give the reviewer only the exact redaction-approved spec.'
+    : kind === 'design-direction'
+      ? 'Return a design proposal ending with `Recommendation: <direction> because <reason>`.'
+      : 'Return findings with severity and a recommendation. End with `VERDICT: CLEAN` or `VERDICT: FINDINGS`.';
+  return `Use Copilot's built-in read-only \`rubber-duck\` via \`task\` for the approved scope and already-prepared prompt; do not run another CLI. Honor the caller's skip and consent gates. Use the runtime-selected independent model for one review. For a user-authorized multi-model panel, use only supported independent model families and keep the same brief.
+
+${requiredOutput} Empty, refused, missing, or invalid output is unavailable coverage, not a pass. Report the actual model if known and never treat the maker's own analysis as the independent result.`;
+}
+
+export const GHCP_OUTSIDE_INTERCEPTS: Record<string, (ctx: TemplateContext, args?: string[]) => string> = {
+  OUTSIDE_PREFLIGHT: () =>
+    'No outside CLI is used on GitHub Copilot. Honor `--no-outside`, `GSTACK_NO_VOICE`, `GSTACK_OFFLINE`, and disabled or unreadable review settings. Otherwise use the independent Copilot review below only when authorized; retain the required native pass without duplicating it.',
+  OUTSIDE_INVOCATION: (_ctx, args) => copilotOutsideReview(args?.[0] === 'spec' ? 'spec' : 'review'),
+  OUTSIDE_PROVENANCE: (ctx, args) =>
+    `Record the independent Copilot result for ${args?.[0] ?? ctx.skillName} as completed, unavailable, disabled, or skipped. Preserve the actual model and family when reported; never invent them. The maker's own result is not independent coverage.`,
+  OUTSIDE_VOICE_ROUTING: () =>
+    'For a generic second opinion on Copilot, use the built-in `/rubber-duck` critic via `task` (replacing external `codex` and `claude-code` CLI wrappers). Honor explicit model or provider requests without substituting another provider.',
+  REVIEW_INLINE_OUTSIDE_PREFLIGHT: () =>
+    'read `sections/edge-case-audit.md` only if an independent Copilot review is authorized',
+};
+
+function adversarialPersistenceBlock(ctx: TemplateContext): string {
+  const isShip = ctx.skillName === 'ship';
+  const skillId = isShip ? 'adversarial-review' : 'edge-case-audit';
+  const phase = isShip ? 'adversarial' : 'edge-case';
+  return `
+
+### Native pass token + result persistence (required for ${isShip ? 'Step 11.5 receipt' : 'Step 5.8 completion'})
+
+Before dispatching the native ${isShip ? 'adversarial subagent (on `DISPATCH: adversarial-native`)' : 'edge-case audit pass'} or an independent reviewer pass, mint a fresh token per attempt (never overwrite the parent's \`REVIEW_START\`):
+
+\`\`\`bash
+~/.claude/skills/gstack/bin/gstack-review-log --start ${skillId}
+\`\`\`
+
+After each started attempt finishes (or is confirmed stopped), persist one record per source, phase and attempt, consuming \`--finish PASS_START\` once (omit \`--finish PASS_START\` and set \`completed:false, converged:false\` if never started):
+
+\`\`\`bash
+~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"${skillId}",${isShip ? '"via":"ship",' : ''}"timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","status":"STATUS","source":"SOURCE","host":"copilot","outside_provider":"host-subagent","outside_status":"OUTSIDE_STATUS","phase":"${phase}","tier":"always","gate":"informational","commit":"'"$(git rev-parse --short HEAD)"'","completed":COMPLETED,"converged":CONVERGED${isShip ? ',"findings":FINDINGS' : ''}}' --finish PASS_START
+\`\`\`
+Use \`"source":"in-host"\` for the required native pass (Step 11.5 requires this completed record when dispatched; outside output cannot replace it).`;
+}
+
 /**
  * Render the native multi-model voice block for a given placeholder, copilot-only.
  * Called by the registry intercept in index.ts; returns '' for non-copilot or unknown keys.
@@ -76,17 +123,18 @@ export function ghcpVoiceFor(key: string, ctx: TemplateContext): string {
 
   return `${role.heading(ctx)}
 
-${role.intro} Independent voices come from the \`task\` tool's \`model\` param — the Codex
-voice runs as the \`gpt-5.3-codex\` model (model diversity is the point; never run every voice on
-one model). The implementer is \`${IMPLEMENTER_MODEL}\`; reviewer voices MUST differ from it.
+${role.intro} ${role.framing}
 
-| Reviewer model | Effort | Why this voice |
+${copilotOutsideReview()}
+
+Only for an explicitly authorized panel: use a different family from the actual implementer.
+The legacy defaults below were paired with \`${IMPLEMENTER_MODEL}\`; use them only if the runtime
+offers them and they still provide independence. Otherwise use the user's approved model routing.
+
+| Optional reviewer model | Effort | Why this voice |
 |---|---|---|
 ${rosterRows}
 
-Launch ${dispatch} **in parallel** (one \`task\` call each), same prompt + scope for each, then
-consolidate. ${role.framing} Pass \`reasoning_effort\` directly and respect each model's ceiling
-(gpt-5.x top at \`xhigh\`, gemini-3.1-pro-preview at \`high\`, only Opus exposes \`max\`); on a
-\`CAPIError 400\` effort rejection or a \`total_turns: 0\` premature exit, relaunch one rung lower on
-that model's ladder — never abandon a voice. These voices inform; they never gate shipping.`;
+If both routes above are available and authorized: ${dispatch}. Give each the same prompt and
+scope, then consolidate. An unavailable role does not count as completed coverage.${key === 'ADVERSARIAL_STEP' ? adversarialPersistenceBlock(ctx) : ''}`;
 }

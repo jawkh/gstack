@@ -7,7 +7,7 @@
 
 import type { TabSession } from './tab-session';
 import type { BrowserManager } from './browser-manager';
-import { consoleBuffer, networkBuffer, dialogBuffer } from './buffers';
+import { consoleBuffer, networkBuffer, dialogBuffer, formatNetworkEntryLine } from './buffers';
 import type { Page, Frame } from 'playwright';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -15,35 +15,139 @@ import { TEMP_DIR } from './platform';
 import { inspectElement, formatInspectorResult, getModificationHistory } from './cdp-inspector';
 import { validateReadPath, validateOutputPath } from './path-security';
 import { stripLoneSurrogates } from './sanitize';
+import { extractCleanText } from './clean-text';
 // Re-export for backward compatibility (tests import from read-commands)
 export { validateReadPath } from './path-security';
 
 // Redaction patterns for sensitive cookie/storage values — exported for test coverage
 export const SENSITIVE_COOKIE_NAME = /(^|[_.-])(token|secret|key|password|credential|auth|jwt|session|csrf|sid)($|[_.-])|api.?key/i;
-export const SENSITIVE_COOKIE_VALUE = /^(eyJ|sk-|sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|sk-ant-|ghp_|gho_|github_pat_|xox[bpsa]-|AKIA[A-Z0-9]{16}|AIza|SG\.|Bearer\s|sbp_)/;
+export const SENSITIVE_COOKIE_VALUE = /^(eyJ|sk-|sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|sk-ant-|ghp_|gho_|github_pat_|xox[bpsa]-|AKIA[A-Z0-9]{16}|AIza|AQ\.|SG\.|Bearer\s|sbp_)/;
 
 /** Detect await keyword, ignoring comments. Accepted risk: await in string literals triggers wrapping (harmless). */
-function hasAwait(code: string): boolean {
+export function hasAwait(code: string): boolean {
   const stripped = code.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
   return /\bawait\b/.test(stripped);
 }
 
-/** Detect whether code needs a block wrapper {…} vs expression wrapper (…) inside an async IIFE. */
-function needsBlockWrapper(code: string): boolean {
-  const trimmed = code.trim();
-  if (trimmed.split('\n').length > 1) return true;
-  if (/\b(const|let|var|function|class|return|throw|if|for|while|switch|try)\b/.test(trimmed)) return true;
-  if (trimmed.includes(';')) return true;
-  return false;
+/**
+ * Find the index of the bracket that closes the group opened at `start`
+ * (which must be `(` or `[`), skipping string literals and escapes.
+ * Returns -1 when unbalanced. Shared by the single-expression scanner below.
+ */
+function findBalancedClose(src: string, start: number): number {
+  const open = src[start];
+  const close = open === '(' ? ')' : ']';
+  let depth = 0;
+  let inString: string | null = null;
+  let escape = false;
+  for (let i = start; i < src.length; i++) {
+    const char = src[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (char === '\\' && inString) {
+      escape = true;
+      continue;
+    }
+    if (inString) {
+      if (char === inString) inString = null;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === '`') {
+      inString = char;
+      continue;
+    }
+    if (char === open) {
+      depth++;
+    } else if (char === close) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Detect whether code is a single top-level expression (such as an IIFE or parenthesized expression),
+ * even if it contains internal statements, semicolons, or multiple lines (#2727).
+ *
+ * The tail after the initial `(...)` group must be a CONTINUOUS member/call/
+ * index chain consumed to end-of-input. Accepting any tail that merely starts
+ * with `(` or `.` classified `(iife)().then(x=>x); stmt` as a single
+ * expression, and the expression wrapper then emitted a SyntaxError.
+ */
+export function isSingleParenOrIifeExpression(code: string): boolean {
+  const trimmed = code.trim().replace(/;+\s*$/, '');
+  let src = trimmed;
+  if (src.startsWith('await ') || src.startsWith('await\t') || src.startsWith('await\n')) {
+    src = src.slice(5).trim();
+  }
+  if (!src.startsWith('(')) return false;
+
+  const mainCloseIndex = findBalancedClose(src, 0);
+  if (mainCloseIndex === -1) return false;
+
+  // Consume the ENTIRE tail as a chain of `.member`, `(...)`, `[...]`, or
+  // optional-chaining segments. Anything else (a `;`, a second statement,
+  // an operator) means this is not a single expression.
+  let i = mainCloseIndex + 1;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '(' || ch === '[') {
+      const close = findBalancedClose(src, i);
+      if (close === -1) return false;
+      i = close + 1;
+      continue;
+    }
+    if (ch === '.' || (ch === '?' && src[i + 1] === '.')) {
+      i += ch === '.' ? 1 : 2;
+      // Member name (or the `(`/`[` of `?.()` / `?.[]`, handled next loop).
+      while (i < src.length && /[\w$]/.test(src[i])) i++;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function canParseJs(source: string): boolean {
+  try {
+    // Compile without invoking: parses JS identically in Bun and the Windows Node server-node.mjs bundle.
+    new Function('return ' + source);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detect whether code needs a block wrapper {…} vs expression wrapper (…) inside an async IIFE.
+ * Parses the candidate inside both `(…)` and `[…]` so unbalanced `)` or `]` cannot break out
+ * of the wrapper and masquerade as a single expression.
+ */
+export function needsBlockWrapper(code: string): boolean {
+  const clean = code.trim().replace(/;+\s*$/, '');
+  return !(
+    canParseJs(`(async()=>(\n${clean}\n))()`) &&
+    canParseJs(`(async()=>[\n${clean}\n])()`)
+  );
 }
 
 /** Wrap code for page.evaluate(), using async IIFE with block or expression body as needed. */
-function wrapForEvaluate(code: string): string {
+export function wrapForEvaluate(code: string): string {
   if (!hasAwait(code)) return code;
   const trimmed = code.trim();
-  return needsBlockWrapper(trimmed)
-    ? `(async()=>{\n${code}\n})()`
-    : `(async()=>(${trimmed}))()`;
+  const cleanExpr = trimmed.replace(/;+\s*$/, '');
+  if (needsBlockWrapper(trimmed)) {
+    return `(async()=>{\n${code}\n})()`;
+  }
+  const oneLine = `(async()=>(${cleanExpr}))()`;
+  return canParseJs(oneLine) ? oneLine : `(async()=>(${cleanExpr}\n))()`;
 }
 
 /** Flags split out of `js`/`eval` args by parseOutArgs. */
@@ -162,18 +266,7 @@ export function writeEvalResult(outPath: string, str: string, opts: { raw: boole
  * Exported for DRY reuse in meta-commands (diff).
  */
 export async function getCleanText(page: Page | Frame): Promise<string> {
-  const raw = await page.evaluate(() => {
-    const body = document.body;
-    if (!body) return '';
-    const clone = body.cloneNode(true) as HTMLElement;
-    clone.querySelectorAll('script, style, noscript, svg').forEach(el => el.remove());
-    return clone.innerText
-      .split('\n')
-      .map(line => line.trim())
-      .filter(line => line.length > 0)
-      .join('\n');
-  });
-  return stripLoneSurrogates(raw);
+  return extractCleanText(page);
 }
 
 /**
@@ -182,7 +275,7 @@ export async function getCleanText(page: Page | Frame): Promise<string> {
  * Prevents cross-origin cookie exfiltration via `js document.cookie` or
  * similar when the agent navigates to an untrusted page.
  */
-function assertJsOriginAllowed(bm: BrowserManager, pageUrl: string): void {
+export function assertJsOriginAllowed(bm: BrowserManager, pageUrl: string): void {
   if (!bm.hasCookieImports()) return;
 
   let hostname: string;
@@ -206,6 +299,46 @@ function assertJsOriginAllowed(bm: BrowserManager, pageUrl: string): void {
       `This prevents cross-origin cookie exfiltration. Navigate to an imported domain or run without imported cookies.`
     );
   }
+}
+
+function resolveCurrentTabId(bm: BrowserManager | undefined, page: Page): number | undefined {
+  if (!bm) return undefined;
+  if (typeof bm.getTabIdForPage === 'function') {
+    const pageTabId = bm.getTabIdForPage(page);
+    if (pageTabId !== undefined) return pageTabId;
+  }
+  if (typeof bm.getActiveTabId === 'function') {
+    const active = bm.getActiveTabId();
+    if (active > 0) return active;
+  }
+  return undefined;
+}
+
+function isEntryForActiveTab(entryTabId: number | undefined, activeTabId: number | undefined): boolean {
+  return entryTabId === undefined || (activeTabId !== undefined && entryTabId === activeTabId);
+}
+
+function formatOtherTabsFooter(otherTabCount: number): string {
+  const noun = otherTabCount === 1 ? 'entry' : 'entries';
+  return `${otherTabCount} ${noun} on other tabs; pass --all-tabs`;
+}
+
+function filterEntriesByTab<T extends { tabId?: number }>(
+  allEntries: T[],
+  activeTabId: number | undefined,
+  allTabs: boolean,
+): { entries: T[]; otherTabCount: number } {
+  if (allTabs) return { entries: allEntries, otherTabCount: 0 };
+  const entries: T[] = [];
+  let otherTabCount = 0;
+  for (const e of allEntries) {
+    if (isEntryForActiveTab(e.tabId, activeTabId)) {
+      entries.push(e);
+    } else {
+      otherTabCount++;
+    }
+  }
+  return { entries, otherTabCount };
 }
 
 export async function handleReadCommand(
@@ -371,26 +504,33 @@ export async function handleReadCommand(
     }
 
     case 'console': {
-      if (args[0] === '--clear') {
-        consoleBuffer.clear();
+      const flags = new Set(args);
+      const allTabs = flags.has('--all-tabs');
+      const activeTabId = resolveCurrentTabId(bm, page);
+      if (flags.has('--clear')) {
+        if (allTabs) {
+          consoleBuffer.clear();
+        } else {
+          consoleBuffer.deleteWhere(e => isEntryForActiveTab(e.tabId, activeTabId));
+        }
         return 'Console buffer cleared.';
       }
-      const entries = args[0] === '--errors'
+      const errorsOnly = flags.has('--errors');
+      const baseEntries = errorsOnly
         ? consoleBuffer.toArray().filter(e => e.level === 'error' || e.level === 'warning')
         : consoleBuffer.toArray();
-      if (entries.length === 0) return args[0] === '--errors' ? '(no console errors)' : '(no console messages)';
-      return entries.map(e =>
-        `[${new Date(e.timestamp).toISOString()}] [${e.level}] ${e.text}`
-      ).join('\n');
+      const { entries, otherTabCount } = filterEntriesByTab(baseEntries, activeTabId, allTabs);
+      const body = entries.length === 0
+        ? (errorsOnly ? '(no console errors)' : '(no console messages)')
+        : entries.map(e =>
+            `[${new Date(e.timestamp).toISOString()}] [${e.level}] ${e.text}`
+          ).join('\n');
+      return otherTabCount > 0 ? `${body}\n${formatOtherTabsFooter(otherTabCount)}` : body;
     }
 
     case 'network': {
-      if (args[0] === '--clear') {
-        networkBuffer.clear();
-        return 'Network buffer cleared.';
-      }
-
-      // Network capture extensions
+      // Leading subcommands take positional arguments (e.g. --filter '--clear' or export path);
+      // dispatch them before scanning metadata flags so their values cannot trigger --clear.
       if (args[0] === '--capture') {
         const {
           startCapture, stopCapture, getCaptureListener, isCaptureActive,
@@ -427,27 +567,50 @@ export async function handleReadCommand(
         return `Exported ${count} captured responses to ${exportPath}`;
       }
 
-      if (args[0] === '--bodies') {
+      const flags = new Set(args);
+      const allTabs = flags.has('--all-tabs');
+      const activeTabId = resolveCurrentTabId(bm, page);
+      if (flags.has('--clear')) {
+        if (allTabs) {
+          networkBuffer.clear();
+        } else {
+          networkBuffer.deleteWhere(e => isEntryForActiveTab(e.tabId, activeTabId));
+        }
+        return 'Network buffer cleared.';
+      }
+
+      if (flags.has('--bodies')) {
         const { getCaptureBuffer } = await import('./network-capture');
         return getCaptureBuffer().summary();
       }
 
-      // Default: show request metadata
-      if (networkBuffer.length === 0) return '(no network requests)';
-      return networkBuffer.toArray().map(e =>
-        `${e.method} ${e.url} → ${e.status || 'pending'} (${e.duration || '?'}ms, ${e.size || '?'}B)`
-      ).join('\n');
+      // Default: show request metadata (active tab + untagged, or all tabs with --all-tabs)
+      const { entries, otherTabCount } = filterEntriesByTab(networkBuffer.toArray(), activeTabId, allTabs);
+      const body = entries.length === 0
+        ? '(no network requests)'
+        : entries.map(e => formatNetworkEntryLine(e)).join('\n');
+      return otherTabCount > 0 ? `${body}\n${formatOtherTabsFooter(otherTabCount)}` : body;
     }
 
     case 'dialog': {
-      if (args[0] === '--clear') {
-        dialogBuffer.clear();
+      const flags = new Set(args);
+      const allTabs = flags.has('--all-tabs');
+      const activeTabId = resolveCurrentTabId(bm, page);
+      if (flags.has('--clear')) {
+        if (allTabs) {
+          dialogBuffer.clear();
+        } else {
+          dialogBuffer.deleteWhere(e => isEntryForActiveTab(e.tabId, activeTabId));
+        }
         return 'Dialog buffer cleared.';
       }
-      if (dialogBuffer.length === 0) return '(no dialogs captured)';
-      return dialogBuffer.toArray().map(e =>
-        `[${new Date(e.timestamp).toISOString()}] [${e.type}] "${e.message}" → ${e.action}${e.response ? ` "${e.response}"` : ''}`
-      ).join('\n');
+      const { entries, otherTabCount } = filterEntriesByTab(dialogBuffer.toArray(), activeTabId, allTabs);
+      const body = entries.length === 0
+        ? '(no dialogs captured)'
+        : entries.map(e =>
+            `[${new Date(e.timestamp).toISOString()}] [${e.type}] "${e.message}" → ${e.action}${e.response ? ` "${e.response}"` : ''}`
+          ).join('\n');
+      return otherTabCount > 0 ? `${body}\n${formatOtherTabsFooter(otherTabCount)}` : body;
     }
 
     case 'is': {
@@ -506,7 +669,7 @@ export async function handleReadCommand(
       }));
       // Redact values that look like secrets (tokens, keys, passwords, JWTs)
       const SENSITIVE_KEY = /(^|[_.-])(token|secret|key|password|credential|auth|jwt|session|csrf)($|[_.-])|api.?key/i;
-      const SENSITIVE_VALUE = /^(eyJ|sk-|sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|sk-ant-|ghp_|gho_|github_pat_|xox[bpsa]-|AKIA[A-Z0-9]{16}|AIza|SG\.|Bearer\s|sbp_)/;
+      const SENSITIVE_VALUE = /^(eyJ|sk-|sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|sk-ant-|ghp_|gho_|github_pat_|xox[bpsa]-|AKIA[A-Z0-9]{16}|AIza|AQ\.|SG\.|Bearer\s|sbp_)/;
       const redacted = JSON.parse(JSON.stringify(storage));
       for (const storeType of ['localStorage', 'sessionStorage'] as const) {
         const store = redacted[storeType];

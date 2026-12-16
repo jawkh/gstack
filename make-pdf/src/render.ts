@@ -1,5 +1,5 @@
 /**
- * Markdown → HTML renderer. Pure function, no I/O, no Playwright.
+ * Markdown → HTML renderer. Pure function, no I/O, no browser.
  *
  * Pipeline:
  *   1. marked parses markdown → HTML
@@ -13,8 +13,10 @@
 
 import { marked } from "marked";
 import { smartypants } from "./smartypants";
-import { printCss, type PrintCssOptions } from "./print-css";
+import { DEFAULT_STYLE, printCss, resolveMargins, type PrintCssOptions, type Style } from "./print-css";
+import { swissCoverTitle, swissFieldHeadingLines } from "./style-swiss";
 import { applyImageDirectives } from "./image-policy";
+import { contentHeightInches, contentWidthInches, DIAGRAM_SLOT_PREFIX } from "./diagram-prepass";
 
 export interface RenderOptions {
   markdown: string;
@@ -31,6 +33,9 @@ export interface RenderOptions {
   watermark?: string;
   noChapterBreaks?: boolean;
   confidential?: boolean;         // default: true
+
+  // Look: "swiss" (default) or "plain".
+  style?: Style;
 
   // Page layout
   pageSize?: "letter" | "a4" | "legal" | "tabloid";
@@ -51,7 +56,7 @@ export interface RenderOptions {
 }
 
 export interface RenderResult {
-  html: string;                   // full HTML document, ready for $B load-html
+  html: string;                   // full HTML document, staged and printed through the browser
   printCss: string;               // for debugging / preview
   bodyHtml: string;               // just the rendered body (tests, snapshots)
   meta: {
@@ -79,15 +84,11 @@ export function render(opts: RenderOptions): RenderResult {
   // 2. Sanitize
   const cleanHtml = sanitizeUntrustedHtml(directedHtml);
 
-  // 3. Decode common entities so smartypants can match raw " and '.
-  //    marked HTML-encodes quotes in text ("hello" → &quot;hello&quot;);
-  //    without decoding, smartypants' regex never fires. These get re-encoded
-  //    implicitly by the browser's HTML parser downstream, and for the ones
-  //    that should stay as curly-quote Unicode, that IS the final form.
-  const decoded = decodeTypographicEntities(cleanHtml);
-
-  // 4. Smartypants (code-safe)
-  const typographicHtml = smartypants(decoded);
+  // 3. Smartypants (code-safe). It reads marked's quote entities
+  //    (&quot;, &#39;) in text as quotes and curls them; tags, code and URLs
+  //    keep theirs, so a decoded quote can never end an attribute value that
+  //    the sanitizer above has already checked.
+  const typographicHtml = smartypants(cleanHtml);
 
   // 4. Derive metadata (title from first H1 if not provided)
   const derivedTitle = opts.title ?? extractFirstHeading(typographicHtml) ?? "Document";
@@ -99,7 +100,10 @@ export function render(opts: RenderOptions): RenderResult {
   // numbering is always off in orchestrator). If the caller supplied a custom
   // footerTemplate, suppress CSS page numbers too so their footer wins.
   const showPageNumbers = opts.pageNumbers !== false && !opts.footerTemplate;
+  const style = opts.style ?? DEFAULT_STYLE;
+  const pageBox = resolveMargins(opts, style);
   const cssOptions: PrintCssOptions = {
+    style,
     cover: opts.cover,
     toc: opts.toc,
     noChapterBreaks: opts.noChapterBreaks,
@@ -109,8 +113,9 @@ export function render(opts: RenderOptions): RenderResult {
     pageSize: opts.pageSize,
     // Compose per-side margins into the CSS shorthand so @page stays the
     // single source of truth even under preferCSSPageSize.
-    margins: composeMargins(opts),
+    margins: composeMargins(pageBox),
     pageNumbers: showPageNumbers,
+    contentHeightIn: contentHeightInches(pageBox),
   };
   const css = printCss(cssOptions);
 
@@ -121,25 +126,25 @@ export function render(opts: RenderOptions): RenderResult {
         subtitle: opts.subtitle,
         author: derivedAuthor,
         date: derivedDate,
+        style,
+        box: { contentWIn: contentWidthInches(pageBox), contentHIn: contentHeightInches(pageBox) },
       })
     : "";
 
-  // TOC anchors must resolve: assign id="toc-N" to each H1-H3 in the same
-  // order buildTocBlock scans them, or every TOC link is a dead href (masked
-  // in PDFs by Chromium outline bookmarks, glaring in --to html). Headings
-  // that already carry an id keep it — the ids array records the ACTUAL id
-  // per heading so TOC entries always link to something real.
-  const anchored = opts.toc ? addHeadingIds(typographicHtml) : { html: typographicHtml, ids: [] };
+  // TOC anchors must resolve: one heading inventory supplies both the TOC
+  // entry labels and their link targets, so an entry can never point at a
+  // different heading (an empty heading or a reused id used to shift them).
+  const anchored = opts.toc ? anchorHeadings(typographicHtml) : { html: typographicHtml, entries: [] };
   const anchoredHtml = anchored.html;
 
-  const tocBlock = opts.toc
-    ? buildTocBlock(anchoredHtml, anchored.ids)
-    : "";
+  const tocBlock = opts.toc ? buildTocBlock(anchored.entries) : "";
+
+  const laidOutHtml = style === "swiss" ? keepFieldHeadingsWithText(anchoredHtml) : anchoredHtml;
 
   // Wrap body in .chapter sections at H1 boundaries if chapter breaks are on.
   const chapterHtml = opts.noChapterBreaks
-    ? `<section class="chapter">${anchoredHtml}</section>`
-    : wrapChaptersByH1(anchoredHtml);
+    ? `<section class="chapter">${laidOutHtml}</section>`
+    : wrapChaptersByH1(laidOutHtml);
 
   const watermarkBlock = opts.watermark
     ? `<div class="watermark">${escapeHtml(opts.watermark)}</div>`
@@ -178,19 +183,6 @@ export function render(opts: RenderOptions): RenderResult {
   };
 }
 
-/**
- * Decode the HTML entities that marked emits for text-node quotes/apostrophes.
- * Only the four that matter for smartypants — leaves &amp; alone because it
- * can be legitimately doubled (&amp;amp;) and we don't want to double-decode.
- */
-function decodeTypographicEntities(html: string): string {
-  return html
-    .replace(/&quot;/g, "\"")
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/&#x27;/g, "'");
-}
-
 // ─── Sanitizer ────────────────────────────────────────────────────────
 
 /**
@@ -214,6 +206,57 @@ function decodeTypographicEntities(html: string): string {
  *     (@import, url(), image-set() with remote string candidates).
  */
 export function sanitizeUntrustedHtml(html: string): string {
+  // smartypants drops U+0000 after this runs, which would join on\u0000error
+  // or java\u0000script: back together, so check the string without it.
+  // A removal can also join what was around it (<scr onx="a"ipt> becomes
+  // <script>), so repeat the pass until nothing changes, and print the page
+  // as text if it never settles.
+  let s = html.replace(/\u0000/g, "");
+  for (let i = 0; i < 8; i++) {
+    const next = sanitizePass(s);
+    if (next === s) return s;
+    s = next;
+  }
+  return escapeHtml(s);
+}
+
+/**
+ * Whether the text at offset starts an attribute of the tag that contains it,
+ * read the way the browser's tokenizer reads that tag from its "<": not
+ * inside a name or a value, and the tag not yet closed.
+ */
+function startsAttribute(str: string, offset: number): boolean {
+  const tagStart = str.lastIndexOf("<", offset);
+  if (tagStart === -1 || !/[a-zA-Z]/.test(str[tagStart + 1] ?? "")) return false;
+  const endsAtSpace = /\s/.test(str[offset] ?? "");
+  let i = tagStart + 1;
+  while (i < offset && !/[\s/>]/.test(str[i]!)) i++;
+  while (i < offset) {
+    if (/[\s/]/.test(str[i]!)) { i++; continue; }
+    if (str[i] === ">") return false;
+    while (i < offset && !/[\s/>=]/.test(str[i]!)) i++;
+    if (i === offset) return endsAtSpace;
+    let j = i;
+    while (j < offset && /\s/.test(str[j]!)) j++;
+    if (str[j] !== "=") continue;
+    j++;
+    while (j < offset && /\s/.test(str[j]!)) j++;
+    if (j >= offset) return false;
+    const q = str[j];
+    if (q === '"' || q === "'") {
+      const close = str.indexOf(q, j + 1);
+      if (close === -1 || close >= offset) return false;
+      i = close + 1;
+      continue;
+    }
+    while (j < offset && !/[\s>]/.test(str[j]!)) j++;
+    if (j === offset) return endsAtSpace;
+    i = j;
+  }
+  return true;
+}
+
+function sanitizePass(html: string): string {
   let s = html;
 
   // Elements to remove entirely (including content).
@@ -234,16 +277,38 @@ export function sanitizeUntrustedHtml(html: string): string {
     return `<svg${attrs}>${body.replace(/<script\b[\s\S]*?<\/script>/gi, "")}</svg>`;
   });
 
-  // Event handler attributes (on* in any case).
-  s = s.replace(/\s+on[a-zA-Z]+\s*=\s*"[^"]*"/gi, "");
-  s = s.replace(/\s+on[a-zA-Z]+\s*=\s*'[^']*'/gi, "");
-  s = s.replace(/\s+on[a-zA-Z]+\s*=\s*[^\s>]+/gi, "");
+  // Event handler attributes (on* in any case). The browser starts an
+  // attribute name after whitespace, a "/" or a closing quote
+  // (<img src="x"/onerror=…>, <img src="x"onerror=…>), so all four count.
+  // An unquoted value stops at a quote or "<": marked writes a quote inside
+  // an attribute as &quot;, so the next straight quote closes the attribute
+  // this handler text sits in, and the next "<" starts a tag (text such as
+  // `a/onset=2` in a code span sits right before </code>). Eating either
+  // would leave an attribute or element open. The value may be empty, so the
+  // handler's name is always removed, even before a value that starts with
+  // "<" (onerror=<!--&#10;… runs its second line). Matching runs over the
+  // whole page, text included, so "/on…=" inside a URL or code goes too.
+  // A quoted value goes with its name only when it holds no "<" or ">":
+  // otherwise the quote may belong to a later element, so the last rule
+  // removes just the name and the rest stays where it was. A value holding
+  // ">" but no "<" also goes when the handler starts an attribute of the tag
+  // it sits in (<div onclick="a > b" class="x">); inside another attribute's
+  // value (title="docs/onload='x">…') the quote may be text, so it stays.
+  s = s.replace(/(?:\s+|(?<=[/"']))on[a-zA-Z]+\s*=\s*"[^"<>]*"/gi, "");
+  s = s.replace(/(?:\s+|(?<=[/"']))on[a-zA-Z]+\s*=\s*'[^'<>]*'/gi, "");
+  s = s.replace(/(?:\s+|(?<=[/"']))on[a-zA-Z]+\s*=\s*(?:"[^"<]*"|'[^'<]*')/gi, (m, offset: number, str: string) =>
+    startsAttribute(str, offset) ? "" : m);
+  s = s.replace(/(?:\s+|(?<=[/"']))on[a-zA-Z]+\s*=\s*[^\s>"'`<]*/gi, "");
 
-  // javascript: URLs in href/src/action/formaction
+  // javascript: URLs in href/src/action/formaction (same attribute starts).
   s = s.replace(
-    /(\s(?:href|src|action|formaction|xlink:href)\s*=\s*)(?:"javascript:[^"]*"|'javascript:[^']*'|javascript:[^\s>]+)/gi,
+    /([\s/"']\s*(?:href|src|action|formaction|xlink:href)\s*=\s*)(?:"javascript:[^"<>]*"|'javascript:[^'<>]*')/gi,
     '$1"#"',
   );
+  // Any other javascript: value (unquoted, or quoted around "<" or ">") loses
+  // only its scheme, so no quote is added or removed. A numeric reference
+  // with more digits after 58 or 3a is another character, not a colon.
+  s = s.replace(/([\s/"']\s*(?:href|src|action|formaction|xlink:href)\s*=\s*["']?[\s\x01-\x20]*)javascript(?::|&colon;|&#0*58(?![0-9]);?|&#x0*3a(?![0-9a-f]);?)/gi, "$1#");
 
   // srcdoc attribute (iframe escape hatch — already stripped via iframe above,
   // but defense-in-depth).
@@ -332,6 +397,28 @@ export function sanitizeUntrustedHtml(html: string): string {
       return NAMED_REFS[legacy];
     });
 
+  // javascript: spelled the way only the browser reads it: entity letters
+  // (&#106;avascript:), or a tab or line break anywhere in the scheme, which
+  // URL parsing drops (java&Tab;script:). Decode the start of each URL
+  // attribute value as the parser will, drop tabs and line breaks, and when
+  // it is still javascript: put "#" in front, which makes the whole value a
+  // fragment. Only the name and the opening quote are matched, so a quote
+  // that really closes an earlier attribute can't hide a later value, and no
+  // quote is added or removed. A value longer than the window that is still
+  // nothing but padding and the start of "javascript:" counts as one.
+  s = s.replace(/(?<=[\s/"'])(\s*(?:href|src|action|formaction|xlink:href)\s*=\s*)(["']?)/gi,
+    (m, pre, q, offset: number, str: string) => {
+      const start = offset + m.length;
+      let end = q ? str.indexOf(q, start) : str.slice(start, start + 2048).search(/[\s>]/);
+      end = end === -1 ? str.length : q ? end : start + end;
+      const truncated = end - start > 2048;
+      let value = str.slice(start, Math.min(end, start + 2048));
+      if (truncated) value = value.replace(/&[#\w]*$/, "");
+      const url = decodeStyleAttrEntities(value).replace(/[\t\n\r]/g, "").replace(/^[\x00-\x20]+/, "").toLowerCase();
+      const live = url.startsWith("javascript:") || (truncated && "javascript:".startsWith(url));
+      return live ? `${pre}${q}#` : m;
+    });
+
   // Inline style attributes — quoted AND unquoted. HTML spec: an unquoted
   // attribute value runs until whitespace or `>`, so
   // <div style=background:url(https://…)> is live markup Chromium honors;
@@ -391,19 +478,91 @@ export function sanitizeUntrustedHtml(html: string): string {
 
 // ─── Cover / TOC / Chapter helpers ────────────────────────────────────
 
+/**
+ * swiss sets an h3 in the left field beside the text that follows it. A float
+ * does not move with that text: when orphans push a paragraph to the next
+ * page, a floated sub-heading stays behind at the page foot. So the h3 and the
+ * paragraph, list or quote right after it go in <div class="swiss-keep">,
+ * where the CSS pins the h3 to the wrapper's top and the wrapper starts where
+ * the text does. min-height keeps a sub-heading longer than its text clear of
+ * the next block. (Code, tables, figures, image-only paragraphs and diagrams,
+ * which are still placeholder paragraphs here, need no wrapper: the CSS keeps
+ * the h3 in normal flow above them.) Each <br> in the heading starts a new
+ * line of that estimate. Only top-level
+ * blocks are paired: an h3 inside raw HTML, a quote or a list item is not in
+ * the field, and the CSS that positions the wrapper applies only at the top.
+ */
+export function keepFieldHeadingsWithText(html: string): string {
+  const blocks = topLevelBlocks(html);
+  const out: string[] = [];
+  let last = 0;
+  for (let i = 0; i + 1 < blocks.length; i++) {
+    const [h3, next] = [blocks[i], blocks[i + 1]];
+    if (h3.tag !== "h3" || !/^(p|ul|ol|blockquote)$/.test(next.tag)) continue;
+    if (html.slice(h3.end, next.start).trim() !== "") continue;
+    const text = html.slice(next.start, next.end);
+    if (next.tag === "p" && /^<p\b[^>]*>[^<]*<img\b[^>]*>[^<]*<\/p>$/i.test(text)) continue;
+    if (next.tag === "p" && new RegExp(`^<p>\\s*${DIAGRAM_SLOT_PREFIX}[0-9a-f]+-\\d+\\s*</p>$`).test(text)) continue;
+    const heading = html.slice(h3.start, h3.end);
+    const lines = heading.split(/<br\b[^>]*>/i).reduce((n, line) => n + swissFieldHeadingLines(stripTags(line)), 0);
+    const minPt = lines * 13 + 2;
+    out.push(html.slice(last, h3.start), `<div class="swiss-keep" style="min-height: ${minPt}pt;">${html.slice(h3.start, next.end)}</div>`);
+    last = next.end;
+    i++;
+  }
+  out.push(html.slice(last));
+  return out.join("");
+}
+
+const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
+
+/**
+ * Spans of the top-level elements in a fragment. Comments are skipped, void
+ * tags open nothing, a close tag with no matching open tag is ignored, and a
+ * close tag closes whatever it left open, so unbalanced raw HTML cannot leave
+ * the rest of the document nested.
+ */
+function topLevelBlocks(html: string): Array<{ tag: string; start: number; end: number }> {
+  const blocks: Array<{ tag: string; start: number; end: number }> = [];
+  const stack: string[] = [];
+  let start = 0;
+  const token = /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-zA-Z][\w-]*)\b[^>]*>/g;
+  let m: RegExpExecArray | null;
+  while ((m = token.exec(html)) !== null) {
+    if (!m[2]) continue;
+    const tag = m[2].toLowerCase();
+    if (m[1]) {
+      const at = stack.lastIndexOf(tag);
+      if (at < 0) continue;
+      stack.length = at;
+      if (at === 0) blocks.push({ tag, start, end: token.lastIndex });
+      continue;
+    }
+    if (VOID_TAGS.has(tag) || m[0].endsWith("/>")) continue;
+    if ((tag === "li" || tag === "p") && stack[stack.length - 1] === tag) stack.pop();
+    if (stack.length === 0) start = m.index;
+    stack.push(tag);
+  }
+  return blocks;
+}
+
 function buildCoverBlock(opts: {
   title: string;
   subtitle?: string;
   author?: string;
   date: string;
+  style: Style;
+  box: { contentWIn: number; contentHIn: number };
 }): string {
   const title = escapeHtml(opts.title);
+  const size = opts.style === "swiss" ? swissCoverTitle(opts.title, opts.box) : undefined;
+  const titleStyle = size ? ` style="font-size: ${size.fontPt}pt; padding-top: ${size.padTopIn}in;"` : "";
   const subtitle = opts.subtitle ? escapeHtml(opts.subtitle) : "";
   const author = opts.author ? escapeHtml(opts.author) : "";
   const date = escapeHtml(opts.date);
   return [
     `<section class="cover">`,
-    `  <h1 class="cover-title">${title}</h1>`,
+    `  <h1 class="cover-title"${titleStyle}>${title}</h1>`,
     subtitle ? `  <p class="cover-subtitle">${subtitle}</p>` : ``,
     `  <hr class="rule">`,
     `  <div class="cover-meta">`,
@@ -414,18 +573,24 @@ function buildCoverBlock(opts: {
   ].filter(Boolean).join("\n");
 }
 
-/**
- * Scan HTML for H1/H2/H3 headings and emit a TOC placeholder.
- * Page numbers are filled in by Paged.js (when --toc is passed and Paged.js
- * polyfill is injected).
- */
-function buildTocBlock(html: string, ids: string[] = []): string {
-  const headings = extractHeadings(html);
-  if (headings.length === 0) return "";
+export interface TocEntry {
+  level: number;
+  text: string;
+  /** The id the heading carries in the output (decoded text, not attribute-escaped). */
+  id: string;
+}
 
-  const items = headings.map((h, i) => {
+/**
+ * Emit the TOC. Each entry links to its heading's id; the empty
+ * `.toc-page` span is filled with the printed page number by
+ * toc-pages.ts after the PDF has been laid out (PDF output only).
+ */
+function buildTocBlock(entries: TocEntry[]): string {
+  if (entries.length === 0) return "";
+
+  const items = entries.map((h) => {
     const level = h.level >= 2 ? "level-2" : "level-1";
-    const id = ids[i] ?? `toc-${i}`;
+    const id = escapeHtml(h.id);
     return [
       `  <li class="${level}">`,
       `    <span class="toc-title"><a href="#${id}">${escapeHtml(h.text)}</a></span>`,
@@ -445,38 +610,61 @@ function buildTocBlock(html: string, ids: string[] = []): string {
   ].join("\n");
 }
 
+const ID_ATTR = /(\sid\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i;
+
 /**
- * Assign id="toc-N" to every H1-H3 in document order — the same order
- * extractHeadings/buildTocBlock use, so anchors and entries line up by index.
- * A heading that already carries an id keeps it, and the returned ids array
- * records the actual id for that slot so the TOC links to the real anchor
- * instead of a nonexistent toc-N.
+ * The single heading inventory behind the TOC. Every H1-H3 with visible text
+ * becomes one entry, in document order, and the entry's id is the id that
+ * heading owns in the output:
+ *   - a heading whose own id is the FIRST element with that id keeps it;
+ *   - a heading with no id, or with an id an earlier element already owns
+ *     (fragment links resolve to the first owner), gets a fresh `toc-N` that
+ *     no element in the document uses.
+ * Headings without text get no entry and no id, so they cannot shift the
+ * entries after them.
  */
-function addHeadingIds(html: string): { html: string; ids: string[] } {
-  const ids: string[] = [];
-  const out = html.replace(/<(h[1-3])([^>]*)>/gi, (full, tag: string, attrs: string) => {
-    const existing = attrs.match(/\bid\s*=\s*["']([^"']*)["']/i)?.[1];
-    if (existing) {
-      ids.push(existing);
-      return full;
-    }
-    const id = `toc-${ids.length}`;
-    ids.push(id);
-    return `<${tag}${attrs} id="${id}">`;
-  });
-  return { html: out, ids };
+export function anchorHeadings(html: string): { html: string; entries: TocEntry[] } {
+  const firstOwner = new Map<string, number>();
+  for (const m of html.matchAll(/<[a-zA-Z][^>]*>/g)) {
+    const id = attrId(m[0]);
+    if (id !== null && !firstOwner.has(id)) firstOwner.set(id, m.index!);
+  }
+  let next = 0;
+  const freshId = (): string => {
+    while (firstOwner.has(`toc-${next}`)) next++;
+    const id = `toc-${next++}`;
+    firstOwner.set(id, -1);
+    return id;
+  };
+
+  const entries: TocEntry[] = [];
+  const out = html.replace(
+    /<(h[1-3])\b([^>]*)>([\s\S]*?)<\/\1>/gi,
+    (full, tag: string, attrs: string, inner: string, offset: number) => {
+      const text = decodeTextEntities(stripTags(inner).trim());
+      if (!text) return full;
+      const level = parseInt(tag.slice(1), 10);
+      const existing = attrId(`<${tag}${attrs}>`);
+      if (existing !== null && firstOwner.get(existing) === offset) {
+        entries.push({ level, text, id: existing });
+        return full;
+      }
+      const id = freshId();
+      entries.push({ level, text, id });
+      const newAttrs = ID_ATTR.test(attrs)
+        ? attrs.replace(ID_ATTR, (_m, pre: string) => `${pre}"${id}"`)
+        : `${attrs} id="${id}"`;
+      return `<${tag}${newAttrs}>${inner}</${tag}>`;
+    },
+  );
+  return { html: out, entries };
 }
 
-function extractHeadings(html: string): Array<{ level: number; text: string }> {
-  const re = /<(h[1-3])[^>]*>([\s\S]*?)<\/\1>/gi;
-  const headings: Array<{ level: number; text: string }> = [];
-  let match;
-  while ((match = re.exec(html)) !== null) {
-    const level = parseInt(match[1].slice(1), 10);
-    const text = decodeTextEntities(stripTags(match[2]).trim());
-    if (text) headings.push({ level, text });
-  }
-  return headings;
+/** The decoded value of a tag's `id` attribute (not `data-id`), or null when absent or empty. */
+function attrId(tag: string): string | null {
+  const m = tag.match(ID_ATTR);
+  const id = m ? decodeTextEntities(m[2] ?? m[3] ?? m[4] ?? "") : "";
+  return id || null;
 }
 
 /**
@@ -548,8 +736,8 @@ function extractFirstHeading(html: string): string | null {
 
 /**
  * Decode HTML entities in plain text extracted from rendered HTML. Distinct
- * from decodeTypographicEntities (which runs on in-pipeline HTML and preserves
- * &amp; because &amp;amp; can be legitimate there). This runs on text destined
+ * from smartypants, which reads only quote entities, only in text, and leaves
+ * &amp; alone because &amp;amp; can be legitimate there. This runs on text destined
  * for <title>, cover, and TOC entries where &amp; MUST become & or escapeHtml
  * produces &amp;amp;.
  *

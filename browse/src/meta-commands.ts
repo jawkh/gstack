@@ -12,16 +12,86 @@ import { validateNavigationUrl } from './url-validation';
 import { checkScope, type TokenInfo } from './token-registry';
 import { validateOutputPath, validateReadPath, SAFE_DIRECTORIES, escapeRegExp } from './path-security';
 import { guardScreenshotBuffer, guardScreenshotPath } from './screenshot-size-guard';
-// Re-export for backward compatibility (tests import from meta-commands)
-export { validateOutputPath, escapeRegExp } from './path-security';
 import * as Diff from 'diff';
 import * as fs from 'fs';
 import * as path from 'path';
 import { writeSecureFile, mkdirSecure } from './file-permissions';
 import { TEMP_DIR } from './platform';
+import { reassertDevice, refuseWhileDevice, screenshotTab } from './device-emulation';
 import { resolveConfig } from './config';
 import { filterSessionCookies } from './session-persist';
+import { didCommandResultNotReachPage, isProvablyReadOnlyCommand } from './error-diagnostics';
+import { containsNestedRunCode } from './run-code-constants';
 import type { Frame } from 'playwright';
+
+/**
+ * Parse screenshot args. Priority: flags (--viewport, --clip, --base64,
+ * --selector) → selector (@ref, CSS) → output path. `outputPath` is set only
+ * when the caller named one; the tunnel gate refuses any that is.
+ */
+export function parseScreenshotArgs(args: string[]): {
+  outputPath?: string;
+  targetSelector?: string;
+  clipRect?: { x: number; y: number; width: number; height: number };
+  viewportOnly: boolean;
+  base64Mode: boolean;
+} {
+  let outputPath: string | undefined;
+  let clipRect: { x: number; y: number; width: number; height: number } | undefined;
+  let targetSelector: string | undefined;
+  let viewportOnly = false;
+  let base64Mode = false;
+
+  const remaining: string[] = [];
+  let flagSelector: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const inline = /^(--clip|--selector)=(.*)$/s.exec(args[i]);
+    const flag = inline ? inline[1] : args[i];
+    const flagValue = () => (inline ? inline[2] : args[++i]);
+    if (flag === '--viewport') {
+      viewportOnly = true;
+    } else if (flag === '--base64') {
+      base64Mode = true;
+    } else if (flag === '--selector') {
+      flagSelector = flagValue();
+      if (!flagSelector) throw new Error('Usage: screenshot --selector <css> [path]');
+    } else if (flag === '--clip') {
+      const coords = flagValue();
+      if (!coords) throw new Error('Usage: screenshot --clip x,y,w,h [path]');
+      const parts = coords.split(',').map(Number);
+      if (parts.length !== 4 || parts.some(isNaN))
+        throw new Error('Usage: screenshot --clip x,y,width,height — all must be numbers');
+      clipRect = { x: parts[0], y: parts[1], width: parts[2], height: parts[3] };
+    } else if (args[i].startsWith('--')) {
+      throw new Error(`Unknown screenshot flag: ${args[i]}`);
+    } else {
+      remaining.push(args[i]);
+    }
+  }
+
+  // Separate target (selector/@ref) from output path
+  for (const arg of remaining) {
+    // File paths containing / and ending with an image/pdf extension are never CSS selectors
+    const isFilePath = arg.includes('/') && /\.(png|jpe?g|webp|pdf)$/i.test(arg);
+    if (isFilePath) {
+      outputPath = arg;
+    } else if (arg.startsWith('@e') || arg.startsWith('@c') || arg.startsWith('.') || arg.startsWith('#') || arg.includes('[')) {
+      targetSelector = arg;
+    } else {
+      outputPath = arg;
+    }
+  }
+
+  // --selector flag takes precedence; conflict with positional selector.
+  if (flagSelector !== undefined) {
+    if (targetSelector !== undefined) {
+      throw new Error('--selector conflicts with positional selector — choose one');
+    }
+    targetSelector = flagSelector;
+  }
+
+  return { outputPath, targetSelector, clipRect, viewportOnly, base64Mode };
+}
 
 /** Tokenize a pipe segment respecting double-quoted strings. */
 function tokenizePipeSegment(segment: string): string[] {
@@ -247,7 +317,7 @@ function buildPdfOptions(parsed: ParsedPdfArgs): Record<string, unknown> {
 export interface MetaCommandOpts {
   chainDepth?: number;
   /** Callback to route subcommands through the full security pipeline (handleCommandInternal) */
-  executeCommand?: (body: { command: string; args?: string[]; tabId?: number }, tokenInfo?: TokenInfo | null) => Promise<{ status: number; result: string; json?: boolean }>;
+  executeCommand?: (body: { command: string; args?: string[]; tabId?: number }, tokenInfo?: TokenInfo | null) => Promise<{ status: number; result: string; json?: boolean; didNotReachPage?: boolean }>;
   /** The port the daemon is listening on (needed by `$B skill run` to point spawned scripts at the daemon). */
   daemonPort?: number;
 }
@@ -260,15 +330,14 @@ export async function handleMetaCommand(
   tokenInfo?: TokenInfo | null,
   opts?: MetaCommandOpts,
 ): Promise<string> {
-  // Per-tab operations use the active session; global operations use bm directly
-  const session = bm.getActiveSession();
-
+  // Per-tab operations read the active session where they run, so status,
+  // stop and restart still answer when every tab was closed (#3167).
   switch (command) {
     // ─── Tabs ──────────────────────────────────────────
     case 'tabs': {
       const tabs = await bm.getTabListWithTitles();
       return tabs.map(t =>
-        `${t.active ? '→ ' : '  '}[${t.id}] ${t.title || '(untitled)'} — ${t.url}`
+        `${t.active ? '→ ' : '  '}[${t.id}] ${t.busy ? '(not responding)' : t.title || '(untitled)'} — ${t.url}${t.owner ? ` (${t.owner})` : ''}`
       ).join('\n');
     }
 
@@ -321,6 +390,10 @@ export async function handleMetaCommand(
       const innerRaw = args[0];
       const innerName = canonicalizeCommand(innerRaw);
       const innerArgs = args.slice(1);
+
+      if (containsNestedRunCode(innerName, innerArgs, canonicalizeCommand)) {
+        throw new Error('RUN_CODE_NESTED: run-code cannot be nested inside tab-each. Target one tab directly with $B run-code --tab-id <N>.');
+      }
 
       // Scope check the inner command before fanning out, so a single
       // permission failure aborts the whole batch instead of partially
@@ -405,15 +478,19 @@ export async function handleMetaCommand(
 
     // ─── Server Control ────────────────────────────────
     case 'status': {
-      const page = bm.getPage();
       const tabs = bm.getTabCount();
       const mode = bm.getConnectionMode();
+      const activeTab = await bm.probeActiveTab();
       return [
         `Status: healthy`,
         `Mode: ${mode}`,
-        `URL: ${page.url()}`,
+        `URL: ${bm.getCurrentUrl()}`,
         `Tabs: ${tabs}`,
         `PID: ${process.pid}`,
+        // #3247: name the busy tab and the ways out that keep the session.
+        ...(activeTab && !activeTab.responsive
+          ? [`Active tab ${activeTab.id}: not responding. Switch with: browse tab <id>, or close it: browse closetab ${activeTab.id}`]
+          : []),
       ].join('\n');
     }
 
@@ -438,58 +515,10 @@ export async function handleMetaCommand(
 
     // ─── Visual ────────────────────────────────────────
     case 'screenshot': {
-      // Parse priority: flags (--viewport, --clip, --base64) → selector (@ref, CSS) → output path
       const page = bm.getPage();
-      let outputPath = `${TEMP_DIR}/browse-screenshot.png`;
-      let clipRect: { x: number; y: number; width: number; height: number } | undefined;
-      let targetSelector: string | undefined;
-      let viewportOnly = false;
-      let base64Mode = false;
-
-      const remaining: string[] = [];
-      let flagSelector: string | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === '--viewport') {
-          viewportOnly = true;
-        } else if (args[i] === '--base64') {
-          base64Mode = true;
-        } else if (args[i] === '--selector') {
-          flagSelector = args[++i];
-          if (!flagSelector) throw new Error('Usage: screenshot --selector <css> [path]');
-        } else if (args[i] === '--clip') {
-          const coords = args[++i];
-          if (!coords) throw new Error('Usage: screenshot --clip x,y,w,h [path]');
-          const parts = coords.split(',').map(Number);
-          if (parts.length !== 4 || parts.some(isNaN))
-            throw new Error('Usage: screenshot --clip x,y,width,height — all must be numbers');
-          clipRect = { x: parts[0], y: parts[1], width: parts[2], height: parts[3] };
-        } else if (args[i].startsWith('--')) {
-          throw new Error(`Unknown screenshot flag: ${args[i]}`);
-        } else {
-          remaining.push(args[i]);
-        }
-      }
-
-      // Separate target (selector/@ref) from output path
-      for (const arg of remaining) {
-        // File paths containing / and ending with an image/pdf extension are never CSS selectors
-        const isFilePath = arg.includes('/') && /\.(png|jpe?g|webp|pdf)$/i.test(arg);
-        if (isFilePath) {
-          outputPath = arg;
-        } else if (arg.startsWith('@e') || arg.startsWith('@c') || arg.startsWith('.') || arg.startsWith('#') || arg.includes('[')) {
-          targetSelector = arg;
-        } else {
-          outputPath = arg;
-        }
-      }
-
-      // --selector flag takes precedence; conflict with positional selector.
-      if (flagSelector !== undefined) {
-        if (targetSelector !== undefined) {
-          throw new Error('--selector conflicts with positional selector — choose one');
-        }
-        targetSelector = flagSelector;
-      }
+      const parsed = parseScreenshotArgs(args);
+      const { clipRect, targetSelector, viewportOnly, base64Mode } = parsed;
+      const outputPath = parsed.outputPath ?? `${TEMP_DIR}/browse-screenshot.png`;
 
       validateOutputPath(outputPath);
 
@@ -507,10 +536,11 @@ export async function handleMetaCommand(
           const resolved = await bm.resolveRef(targetSelector);
           const locator = 'locator' in resolved ? resolved.locator : page.locator(resolved.selector);
           buffer = await locator.screenshot({ timeout: 5000 });
+          await reassertDevice(bm.getActiveSession());
         } else if (clipRect) {
-          buffer = await page.screenshot({ clip: clipRect });
+          buffer = await screenshotTab(bm.getActiveSession(), { clip: clipRect });
         } else {
-          buffer = await page.screenshot({ fullPage: !viewportOnly });
+          buffer = await screenshotTab(bm.getActiveSession(), { fullPage: !viewportOnly });
           // Guard the most common API-bricking case (fullPage). Element /
           // clip captures usually stay within the cap; we still guard the
           // path-mode below for fullPage writes.
@@ -526,15 +556,16 @@ export async function handleMetaCommand(
         const resolved = await bm.resolveRef(targetSelector);
         const locator = 'locator' in resolved ? resolved.locator : page.locator(resolved.selector);
         await locator.screenshot({ path: outputPath, timeout: 5000 });
+        await reassertDevice(bm.getActiveSession());
         return `Screenshot saved (element): ${outputPath}`;
       }
 
       if (clipRect) {
-        await page.screenshot({ path: outputPath, clip: clipRect });
+        await screenshotTab(bm.getActiveSession(), { path: outputPath, clip: clipRect });
         return `Screenshot saved (clip ${clipRect.x},${clipRect.y},${clipRect.width},${clipRect.height}): ${outputPath}`;
       }
 
-      await page.screenshot({ path: outputPath, fullPage: !viewportOnly });
+      await screenshotTab(bm.getActiveSession(), { path: outputPath, fullPage: !viewportOnly });
       if (!viewportOnly) await guardScreenshotPath(outputPath);
       return `Screenshot saved${viewportOnly ? ' (viewport)' : ''}: ${outputPath}`;
     }
@@ -570,6 +601,7 @@ export async function handleMetaCommand(
     }
 
     case 'responsive': {
+      refuseWhileDevice(bm.getActiveSession(), 'responsive');
       const page = bm.getPage();
       const prefix = args[0] || `${TEMP_DIR}/browse-responsive`;
       validateOutputPath(prefix);
@@ -581,18 +613,20 @@ export async function handleMetaCommand(
       const originalViewport = page.viewportSize();
       const results: string[] = [];
 
-      for (const vp of viewports) {
-        await page.setViewportSize({ width: vp.width, height: vp.height });
-        const screenshotPath = `${prefix}-${vp.name}.png`;
-        validateOutputPath(screenshotPath);
-        await page.screenshot({ path: screenshotPath, fullPage: true });
-        await guardScreenshotPath(screenshotPath);
-        results.push(`${vp.name} (${vp.width}x${vp.height}): ${screenshotPath}`);
-      }
-
-      // Restore original viewport
-      if (originalViewport) {
-        await page.setViewportSize(originalViewport);
+      try {
+        for (const vp of viewports) {
+          await page.setViewportSize({ width: vp.width, height: vp.height });
+          const screenshotPath = `${prefix}-${vp.name}.png`;
+          validateOutputPath(screenshotPath);
+          await page.screenshot({ path: screenshotPath, fullPage: true });
+          await guardScreenshotPath(screenshotPath);
+          results.push(`${vp.name} (${vp.width}x${vp.height}): ${screenshotPath}`);
+        }
+      } finally {
+        // Restore original viewport even if a screenshot throws mid-loop
+        if (originalViewport) {
+          await page.setViewportSize(originalViewport).catch(() => {});
+        }
       }
 
       return results.join('\n');
@@ -630,6 +664,11 @@ export async function handleMetaCommand(
         return { rawName, name, args: cmdArgs };
       });
 
+      // Preflight-reject nested run-code (including inside nested tab-each/chain) BEFORE executing step 0.
+      if (commands.some(c => containsNestedRunCode(c.name, c.args, canonicalizeCommand))) {
+        throw new Error('RUN_CODE_NESTED: run-code cannot be nested inside chain. Run $B run-code directly outside chain.');
+      }
+
       // Pre-validate ALL subcommands against the token's scope before executing any.
       // Uses canonical name so aliases don't bypass scope checks.
       if (tokenInfo && tokenInfo.clientId !== 'root') {
@@ -649,12 +688,16 @@ export async function handleMetaCommand(
       // events (chain emits 1 event), increment chain depth (recursion guard).
       const executeCmd = opts?.executeCommand;
       const results: string[] = [];
+      const completedSteps: string[] = [];
+      let mutatingActionsCompleted = 0;
       let lastWasWrite = false;
+      let chainFailed = false;
 
       if (executeCmd) {
         // Full security pipeline via handleCommandInternal.
         // Pass rawName so the server's own canonicalization is a no-op (already canonical).
-        for (const c of commands) {
+        for (let i = 0; i < commands.length; i++) {
+          const c = commands[i];
           const cr = await executeCmd(
             { command: c.name, args: c.args },
             tokenInfo,
@@ -662,13 +705,37 @@ export async function handleMetaCommand(
           const label = c.rawName === c.name ? c.name : `${c.rawName}→${c.name}`;
           if (cr.status === 200) {
             results.push(`[${label}] ${cr.result}`);
+            completedSteps.push(label);
+            if (!isProvablyReadOnlyCommand(c.name, c.args)) {
+              mutatingActionsCompleted++;
+            }
+            lastWasWrite = WRITE_COMMANDS.has(c.name);
           } else {
-            // Parse error from JSON result
+            // Parse error from JSON result and fail-fast without running remaining steps.
             let errMsg = cr.result;
             try { errMsg = JSON.parse(cr.result).error || cr.result; } catch (err: any) { if (!(err instanceof SyntaxError)) throw err; }
             results.push(`[${label}] ERROR: ${errMsg}`);
+
+            const stepDidNotReachPage = didCommandResultNotReachPage(cr, c.name, c.args);
+            const safeToRetry = mutatingActionsCompleted === 0 && stepDidNotReachPage;
+            const skippedCount = commands.length - i - 1;
+            const completedSummary = completedSteps.length > 0
+              ? `${completedSteps.length} (${completedSteps.join(', ')})`
+              : '0 (none)';
+            const retryReason = safeToRetry
+              ? 'no mutating actions ran and failed step did not reach the page'
+              : mutatingActionsCompleted > 0
+                ? `${mutatingActionsCompleted} prior mutating action${mutatingActionsCompleted === 1 ? '' : 's'} completed; inspect page state before retrying`
+                : `failed step "${label}" may have reached or mutated the page; inspect page state before retrying`;
+
+            results.push(
+              `[chain] FAILED at step ${i + 1}/${commands.length} (${label}); skipped ${skippedCount} remaining step${skippedCount === 1 ? '' : 's'}\n` +
+              `actions_completed: ${completedSummary}\n` +
+              `safe_to_retry: ${safeToRetry} (${retryReason})`,
+            );
+            chainFailed = true;
+            break;
           }
-          lastWasWrite = WRITE_COMMANDS.has(c.name);
         }
       } else {
         // No fallback dispatcher. The old direct-dispatch branch here
@@ -680,9 +747,9 @@ export async function handleMetaCommand(
         throw new Error('chain requires the browse server (no executeCommand context)');
       }
 
-      // Wait for network to settle after write commands before returning
-      if (lastWasWrite) {
-        await bm.getPage().waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {});
+      // Wait for network to settle (domcontentloaded only — never block 2s on polling/SSE)
+      if (!chainFailed && lastWasWrite) {
+        await bm.getPage().waitForLoadState('domcontentloaded', { timeout: 2000 }).catch(() => {});
       }
 
       return results.join('\n\n');
@@ -719,10 +786,11 @@ export async function handleMetaCommand(
     // ─── Snapshot ─────────────────────────────────────
     case 'snapshot': {
       const isScoped = tokenInfo && tokenInfo.clientId !== 'root';
-      const snapshotResult = await handleSnapshot(args, session, {
+      const snapshotResult = await handleSnapshot(args, bm.getActiveSession(), {
         splitForScoped: !!isScoped,
       });
-      // Scoped tokens get split format (refs outside envelope); root gets basic wrapping
+      // Scoped tokens get split format (refs outside envelope); root gets basic wrapping.
+      // server.ts still runs scoped content filters on snapshot but skips a second envelope wrap.
       if (isScoped) {
         return snapshotResult; // already has envelope from split format
       }
@@ -736,6 +804,7 @@ export async function handleMetaCommand(
     }
 
     case 'resume': {
+      const session = bm.getActiveSession();
       bm.resume();
       // Re-snapshot to capture current page state after human interaction
       const isScoped2 = tokenInfo && tokenInfo.clientId !== 'root';
@@ -916,12 +985,13 @@ export async function handleMetaCommand(
 
       if (action === 'save') {
         const state = await bm.saveState();
+        const activeId = bm.getActiveTabId();
         // V1: cookies + URLs only (not localStorage — breaks on load-before-navigate)
         const saveData = {
           version: 1,
           savedAt: new Date().toISOString(),
           cookies: state.cookies,
-          pages: state.pages.map(p => ({ url: p.url, isActive: p.isActive })),
+          pages: state.pages.map(p => ({ url: p.url, isActive: p.tabId === activeId })),
         };
         writeSecureFile(statePath, JSON.stringify(saveData, null, 2));
         return `State saved: ${statePath} (${state.cookies.length} cookies, ${state.pages.length} pages)\n⚠️  Cookies stored in plaintext. Delete when no longer needed.`;

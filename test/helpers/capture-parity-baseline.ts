@@ -66,29 +66,14 @@ export interface CaptureOptions {
 
 /** Extract the frontmatter description from a SKILL.md file. Empty string if none. */
 export function extractDescription(content: string): string {
-  if (!content.startsWith('---\n')) return '';
-  const fmEnd = content.indexOf('\n---', 4);
-  if (fmEnd === -1) return '';
-  const frontmatter = content.slice(4, fmEnd);
-  const lines = frontmatter.split('\n');
-  let inDescription = false;
-  const descLines: string[] = [];
-  for (const line of lines) {
-    if (line.match(/^description:\s*\|?\s*$/)) {
-      inDescription = true;
-      continue;
-    }
-    if (line.match(/^description:\s+/)) {
-      descLines.push(line.replace(/^description:\s+/, ''));
-      inDescription = true;
-      continue;
-    }
-    if (inDescription) {
-      if (line.match(/^\w+:\s/)) break;
-      descLines.push(line.trim());
-    }
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) return '';
+  try {
+    const parsed = Bun.YAML.parse(match[1]) as Record<string, unknown> | null;
+    return typeof parsed?.description === 'string' ? parsed.description.trim() : '';
+  } catch {
+    return '';
   }
-  return descLines.join('\n').trim();
 }
 
 /** Estimate token count via 4 chars/token. Crude but matches existing budget-regression usage. */
@@ -141,8 +126,8 @@ function discoverEvalCoverage(repoRoot: string, skills: string[]): {
 
 function getGitInfo(repoRoot: string): { commit: string; branch: string } {
   try {
-    const commit = execSync('git rev-parse --short HEAD', { cwd: repoRoot, encoding: 'utf-8' }).trim();
-    const branch = execSync('git rev-parse --abbrev-ref HEAD', { cwd: repoRoot, encoding: 'utf-8' }).trim();
+    const commit = execSync('git rev-parse --short HEAD', { cwd: repoRoot, encoding: 'utf-8', timeout: 30_000 }).trim();
+    const branch = execSync('git rev-parse --abbrev-ref HEAD', { cwd: repoRoot, encoding: 'utf-8', timeout: 30_000 }).trim();
     return { commit, branch };
   } catch {
     return { commit: 'unknown', branch: 'unknown' };

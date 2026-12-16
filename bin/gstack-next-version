@@ -1,17 +1,20 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null
 // gstack-next-version — host-aware VERSION allocator for /ship.
 //
 // Queries the PR queue (GitHub or GitLab), fetches each open PR's VERSION,
-// scans configurable Conductor sibling worktrees, picks the next free version
+// scans sibling git worktrees and Conductor workspaces, picks the next free version
 // slot at the requested bump level, and emits the whole picture as JSON.
 //
 // Contract: util NEVER writes files or mutates state. Pure reader + reporter.
-// /ship consumes the JSON and decides what to do.
+// /ship consumes the JSON and decides what to do. `unknown_claims` lists the
+// open PRs whose VERSION could not be read (a 15 s timeout or a non-404
+// failure): their claims are unknown, so the picked slot may collide, and
+// `complete` is false (a provisional pick, also said on stderr and in warnings).
 //
 // Usage:
 //   gstack-next-version --base <branch> --bump <major|minor|patch|micro> \
 //     --current-version <X.Y.Z.W> [--workspace-root <path>|null] \
-//     [--version-path <path>] [--json]
+//     [--version-path <path>] [--summary|--ship-summary] [--json]
 //
 // VERSION path resolution (monorepo support):
 //   1. --version-path <path> CLI flag (highest priority)
@@ -27,12 +30,15 @@
 // provide (#2501).
 //
 // Exit codes:
-//   0 — emitted JSON successfully (may include "offline":true or "host":"unknown")
-//   2 — invalid arguments
+//   0 — emitted JSON successfully (may include "offline":true or "host":"unknown",
+//       or "no_version":true with "version":null when no version source is
+//       configured — see resolveVersionSource in lib/version-source.ts)
+//   2 — invalid arguments, or a configured version source that is missing,
+//       empty, unreadable or malformed
 //   3 — util bug (unexpected exception)
 
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -43,6 +49,9 @@ import {
   cmpVersion,
   bumpWasCoerced,
   extractVersion,
+  noVersionNotice,
+  resolveVersionRel,
+  resolveVersionSource,
   type Bump,
   type Version,
   type VersionWidth,
@@ -78,10 +87,31 @@ type Output = {
   active_siblings: Sibling[];
   reason: string;
   warnings: string[];
+  unknown_claims: number[];
+  complete: boolean;
+};
+
+type SummaryOutput = {
+  branch_version: string | null;
+  version: string | null;
+  claimed_count: number;
+  offline: boolean;
+};
+
+type ShipSummaryOutput = {
+  version: string | null;
+  offline: boolean;
+  fallback: "git" | null;
+  complete: boolean;
+  unknown_claims: number[];
+  claimed: Array<{ pr: number; version: string }>;
+  active_siblings: Array<{ version: string }>;
+  warnings: string[];
 };
 
 const ACTIVE_SIBLING_MAX_AGE_S = 24 * 60 * 60;
 const GH_API_CONCURRENCY = 10;
+const VERSION_FETCH_TIMEOUT_MS = 15000;
 
 // Collision resolution: bump past the highest claimed within the same level.
 // Semantics: if my bump is MINOR and the queue claims 1.7.0.0, I advance to
@@ -111,21 +141,42 @@ function runCommand(cmd: string, args: string[], timeoutMs = 15000): { ok: boole
   };
 }
 
+// Async twin of runCommand for the per-PR VERSION fetches, so GH_API_CONCURRENCY
+// workers really overlap. A fetch past timeoutMs is killed and settles at once
+// as timedOut, without waiting on output pipes a descendant may still hold.
+function runCommandAsync(cmd: string, args: string[], timeoutMs: number): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((done) => {
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      child.stdout.destroy();
+      child.stderr.destroy();
+      done({ ok: false, stdout, stderr, timedOut: true });
+    }, timeoutMs);
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      done({ ok: false, stdout, stderr: stderr || String(error), timedOut: false });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      done({ ok: code === 0, stdout, stderr, timedOut: false });
+    });
+  });
+}
+
 // VERSION-path resolution for monorepos. Priority: CLI flag > .gstack/version-path
 // at repo root > "VERSION". Pure function; takes the repo root as an argument so
 // tests can drive it with a fixture dir without mocking git.
 function resolveVersionPath(override: string | undefined, repoRoot: string): string {
-  if (override) return override.trim();
-  const configFile = join(repoRoot, ".gstack", "version-path");
-  if (existsSync(configFile)) {
-    try {
-      const firstLine = readFileSync(configFile, "utf8").split("\n")[0]?.trim() ?? "";
-      if (firstLine) return firstLine;
-    } catch {
-      // fall through to default
-    }
+  try {
+    return resolveVersionRel(repoRoot, override).rel;
+  } catch {
+    return "VERSION";
   }
-  return "VERSION";
 }
 
 function repoToplevel(): string {
@@ -165,7 +216,7 @@ function zeroBaseAtLocalWidth(versionPath: string, repoRoot: string): string {
 function readBaseVersion(base: string, versionPath: string, repoRoot: string, warnings: string[]): string {
   // git fetch is best-effort; we tolerate failure and fall back to whatever
   // origin/<base> currently points at.
-  runCommand("git", ["fetch", "origin", base, "--quiet"], 10000);
+  runCommand("git", ["fetch", "--no-auto-maintenance", "origin", base, "--quiet"], 10000);
   const r = runCommand("git", ["show", `origin/${base}:${versionPath}`]);
   if (!r.ok) {
     const assumed = zeroBaseAtLocalWidth(versionPath, repoRoot);
@@ -181,7 +232,13 @@ function readBaseVersion(base: string, versionPath: string, repoRoot: string, wa
   return v;
 }
 
-async function fetchGithubClaimed(base: string, versionPath: string, excludePR: number | null, warnings: string[]): Promise<{ claimed: ClaimedPR[]; offline: boolean }> {
+async function fetchGithubClaimed(
+  base: string,
+  versionPath: string,
+  excludePR: number | null,
+  warnings: string[],
+  fetchTimeoutMs = VERSION_FETCH_TIMEOUT_MS,
+): Promise<{ claimed: ClaimedPR[]; offline: boolean; unknownClaims: number[] }> {
   const list = runCommand("gh", [
     "pr",
     "list",
@@ -196,7 +253,7 @@ async function fetchGithubClaimed(base: string, versionPath: string, excludePR: 
   ]);
   if (!list.ok) {
     warnings.push(`gh pr list failed: ${list.stderr.trim().slice(0, 200)}`);
-    return { claimed: [], offline: true };
+    return { claimed: [], offline: true, unknownClaims: [] };
   }
   let prs: {
     number: number;
@@ -209,7 +266,7 @@ async function fetchGithubClaimed(base: string, versionPath: string, excludePR: 
     prs = JSON.parse(list.stdout);
   } catch (e) {
     warnings.push(`gh pr list returned invalid JSON`);
-    return { claimed: [], offline: true };
+    return { claimed: [], offline: true, unknownClaims: [] };
   }
   // Determine our repo owner to filter out fork PRs. `gh api contents?ref=<branch>`
   // resolves to OUR repo regardless of where the PR originated, so fork PRs would
@@ -221,43 +278,56 @@ async function fetchGithubClaimed(base: string, versionPath: string, excludePR: 
     : prs
   ).filter((p) => excludePR === null || p.number !== excludePR);
   // Fetch each PR's VERSION at its head in parallel (bounded concurrency).
+  // Workers finish in any order, so claims and warnings are sorted by PR number.
   const results: ClaimedPR[] = [];
+  const prWarnings: { pr: number; text: string }[] = [];
+  const unknownClaims: number[] = [];
   const queue = [...sameRepoPRs];
   const workers = Array.from({ length: Math.min(GH_API_CONCURRENCY, sameRepoPRs.length) }, async () => {
     while (queue.length) {
       const pr = queue.shift();
       if (!pr) return;
+      const warn = (text: string) => prWarnings.push({ pr: pr.number, text: `PR #${pr.number}: ${text}` });
       // gh passes branch name via argv, not shell — safe.
       // encodeURI handles spaces in subproject paths (e.g. "Tinas Second Brain/...")
       // while leaving "/" untouched so the GitHub Contents API gets the path intact.
-      const content = runCommand("gh", [
+      const content = await runCommandAsync("gh", [
         "api",
         `repos/{owner}/{repo}/contents/${encodeURI(versionPath)}?ref=${encodeURIComponent(pr.headRefName)}`,
         "-q",
         ".content",
-      ]);
+      ], fetchTimeoutMs);
+      if (content.timedOut) {
+        unknownClaims.push(pr.number);
+        warn(`VERSION fetch timed out after ${fetchTimeoutMs / 1000} s; claim unknown, the slot may collide; rerun, then ask the coordinator`);
+        continue;
+      }
       if (!content.ok) {
-        warnings.push(
-          `PR #${pr.number}: could not fetch ${versionPath} (fork, private, or wrong path — try --version-path or .gstack/version-path)`,
-        );
+        if (/HTTP 404|Not Found/i.test(content.stderr)) {
+          warn(`could not fetch ${versionPath} (fork, private, or wrong path — try --version-path or .gstack/version-path)`);
+        } else {
+          unknownClaims.push(pr.number);
+          warn(`VERSION fetch failed (${content.stderr.trim().split("\n")[0]?.slice(0, 200) || "no error output"}); claim unknown, the slot may collide; rerun, then ask the coordinator`);
+        }
         continue;
       }
       let versionStr: string;
       try {
         versionStr = extractVersion(Buffer.from(content.stdout.trim(), "base64").toString("utf8"), versionPath);
       } catch {
-        warnings.push(`PR #${pr.number}: VERSION is not valid base64`);
+        warn("VERSION is not valid base64");
         continue;
       }
       if (!parseVersion(versionStr)) {
-        warnings.push(`PR #${pr.number}: VERSION is malformed (${versionStr})`);
+        warn(`VERSION is malformed (${versionStr})`);
         continue;
       }
       results.push({ pr: pr.number, branch: pr.headRefName, version: versionStr, url: pr.url });
     }
   });
   await Promise.all(workers);
-  return { claimed: results, offline: false };
+  warnings.push(...prWarnings.sort((a, b) => a.pr - b.pr).map((w) => w.text));
+  return { claimed: results.sort((a, b) => a.pr - b.pr), offline: false, unknownClaims: unknownClaims.sort((a, b) => a - b) };
 }
 
 async function fetchGitlabClaimed(base: string, versionPath: string, excludePR: number | null, warnings: string[]): Promise<{ claimed: ClaimedPR[]; offline: boolean }> {
@@ -333,22 +403,40 @@ function currentRepoSlug(): string {
   return m ? m[1] : "";
 }
 
-function scanSiblings(root: string | null, versionPath: string, claimed: ClaimedPR[], warnings: string[]): Sibling[] {
-  if (!root || !existsSync(root)) return [];
+function canonicalPath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+// Conductor layout: <root>/<repo>/<workspace>/. Separate clones live here too,
+// and git does not list those as worktrees.
+function workspaceRootPaths(root: string, warnings: string[]): string[] {
+  if (!existsSync(root)) return [];
   const mySlug = currentRepoSlug();
   if (!mySlug) {
-    warnings.push("could not determine current repo slug; skipping sibling scan");
+    warnings.push("could not determine current repo slug; skipping the workspace_root scan");
     return [];
   }
-  const repoName = mySlug.split("/").pop() ?? "";
-  // Conductor layout: <root>/<repo>/<workspace>/
-  const repoDir = join(root, repoName);
+  const repoDir = join(root, mySlug.split("/").pop() ?? "");
   if (!existsSync(repoDir)) return [];
-  const myAbsPath = resolve(process.cwd());
+  return readdirSync(repoDir).map((name) => join(repoDir, name));
+}
+
+function scanSiblings(root: string | null, versionPath: string, claimed: ClaimedPR[], warnings: string[]): Sibling[] {
+  if (!root) return [];
+  // Every checkout git links to this repository, wherever it was created (#4196).
+  const worktrees = runCommand("git", ["worktree", "list", "--porcelain"]);
+  const linked = worktrees.ok
+    ? worktrees.stdout.split("\n").filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length))
+    : [];
+  const topLevel = runCommand("git", ["rev-parse", "--show-toplevel"]);
+  const myAbsPath = canonicalPath(topLevel.ok ? topLevel.stdout.trim() : process.cwd());
   const results: Sibling[] = [];
-  for (const name of readdirSync(repoDir)) {
-    const p = join(repoDir, name);
-    if (resolve(p) === myAbsPath) continue;
+  for (const p of new Set([...linked, ...workspaceRootPaths(root, warnings)].map(canonicalPath))) {
+    if (p === myAbsPath) continue;
     try {
       const s = statSync(p);
       if (!s.isDirectory()) continue;
@@ -394,13 +482,15 @@ function markActiveSiblings(siblings: Sibling[], baseVersion: Version): Sibling[
   });
 }
 
-function parseArgs(argv: string[]): { base: string; bump: Bump; current: string; workspaceRoot?: string; excludePR: number | null; versionPath?: string; help: boolean } {
+function parseArgs(argv: string[]): { base: string; bump: Bump; current: string; workspaceRoot?: string; excludePR: number | null; versionPath?: string; summary: boolean; shipSummary: boolean; help: boolean } {
   let base = "";
   let bump: Bump | "" = "";
   let current = "";
   let workspaceRoot: string | undefined;
   let excludePR: number | null = null;
   let versionPath: string | undefined;
+  let summary = false;
+  let shipSummary = false;
   let help = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -409,13 +499,15 @@ function parseArgs(argv: string[]): { base: string; bump: Bump; current: string;
     else if (a === "--current-version") current = argv[++i] ?? "";
     else if (a === "--workspace-root") workspaceRoot = argv[++i];
     else if (a === "--version-path") versionPath = argv[++i];
+    else if (a === "--summary") summary = true;
+    else if (a === "--ship-summary") shipSummary = true;
     else if (a === "--exclude-pr") {
       const n = Number(argv[++i]);
       excludePR = Number.isFinite(n) && n > 0 ? n : null;
     }
     else if (a === "-h" || a === "--help") help = true;
   }
-  if (help) return { base: "", bump: "micro", current: "", excludePR: null, help: true };
+  if (help) return { base: "", bump: "micro", current: "", excludePR: null, summary: false, shipSummary: false, help: true };
   if (!base) {
     // Detect the default branch instead of assuming main (local-only repos
     // on trunk/master work like GitHub repos on main). Same probe order as
@@ -450,7 +542,11 @@ function parseArgs(argv: string[]): { base: string; bump: Bump; current: string;
     console.error(`Error: --bump must be major|minor|patch|micro (got ${bump})`);
     process.exit(2);
   }
-  return { base, bump: bump as Bump, current, workspaceRoot, excludePR, versionPath, help: false };
+  if (summary && shipSummary) {
+    console.error("Error: --summary and --ship-summary are mutually exclusive");
+    process.exit(2);
+  }
+  return { base, bump: bump as Bump, current, workspaceRoot, excludePR, versionPath, summary, shipSummary, help: false };
 }
 
 // Auto-detect: if --exclude-pr wasn't passed, check whether the current branch
@@ -483,6 +579,70 @@ function autoDetectExcludePR(): number | null {
 // store, and the base's own history records every version already shipped.
 // None of it needs a token or a working `gh`. So "offline" degrades the QUEUE
 // VIEW (no PR numbers, no draft status) without degrading the ALLOCATION.
+function resolveOwnOriginOwnership(baseShort: string): {
+  trackedOriginBranch: string;
+  allowAncestorMatchFor: string;
+} {
+  const headRef = runCommand("git", ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  const localBranch = headRef.ok ? headRef.stdout.trim() : "";
+  if (!localBranch) return { trackedOriginBranch: "", allowAncestorMatchFor: "" };
+
+  // If origin fetches from one repository and pushes to another (e.g. a fork
+  // via remote.origin.pushurl or multiple push URLs), pushing does not target
+  // origin's fetch branches — preserve every claim.
+  const fetchUrlsR = runCommand("git", ["remote", "get-url", "--all", "origin"]);
+  const pushUrlsR = runCommand("git", ["remote", "get-url", "--all", "--push", "origin"]);
+  if (fetchUrlsR.ok && pushUrlsR.ok) {
+    const fetchUrls = fetchUrlsR.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+    const pushUrls = pushUrlsR.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+    if (fetchUrls.length !== 1 || pushUrls.length !== 1 || fetchUrls[0] !== pushUrls[0]) {
+      return { trackedOriginBranch: "", allowAncestorMatchFor: "" };
+    }
+  }
+
+  const pushRemoteR = runCommand("git", ["config", "--get", `branch.${localBranch}.pushRemote`]);
+  const pushDefaultR = runCommand("git", ["config", "--get", "remote.pushDefault"]);
+  const trackRemoteR = runCommand("git", ["config", "--get", `branch.${localBranch}.remote`]);
+  const trackMergeR = runCommand("git", ["config", "--get", `branch.${localBranch}.merge`]);
+
+  const pushRemote =
+    (pushRemoteR.ok ? pushRemoteR.stdout.trim() : "") ||
+    (pushDefaultR.ok ? pushDefaultR.stdout.trim() : "");
+  const trackRemote = trackRemoteR.ok ? trackRemoteR.stdout.trim() : "";
+
+  // A branch publishing to or tracking a non-origin remote (e.g. a fork)
+  // never owns same-named branches on origin.
+  if (pushRemote && pushRemote !== "origin") {
+    return { trackedOriginBranch: "", allowAncestorMatchFor: "" };
+  }
+  if (!pushRemote && trackRemote && trackRemote !== "origin" && trackRemote !== ".") {
+    return { trackedOriginBranch: "", allowAncestorMatchFor: "" };
+  }
+
+  // Explicitly tracking a non-base branch:
+  // - origin/<localBranch> proves ownership even after local amends or rebases.
+  // - any other non-base branch (e.g. local topic tracking origin/stacked) must
+  //   not fall through to the ancestry shortcut for origin/<localBranch>.
+  if ((trackRemote === "origin" || trackRemote === ".") && trackMergeR.ok) {
+    const mergeRef = trackMergeR.stdout.trim();
+    const tracked = mergeRef.startsWith("refs/heads/")
+      ? mergeRef.slice("refs/heads/".length)
+      : mergeRef.startsWith("refs/")
+        ? ""
+        : mergeRef;
+    if (mergeRef && tracked !== baseShort) {
+      if (trackRemote === "origin" && tracked === localBranch) {
+        return { trackedOriginBranch: tracked, allowAncestorMatchFor: localBranch };
+      }
+      return { trackedOriginBranch: "", allowAncestorMatchFor: "" };
+    }
+  }
+
+  // Only untracked or base-tracking branches use the ancestry shortcut:
+  // own origin/<localBranch> only when its tip commit is an ancestor of HEAD.
+  return { trackedOriginBranch: "", allowAncestorMatchFor: localBranch };
+}
+
 function fetchGitClaimed(
   base: string,
   versionPath: string,
@@ -490,6 +650,21 @@ function fetchGitClaimed(
 ): ClaimedPR[] {
   const claims: ClaimedPR[] = [];
   const baseShort = base.replace(/^origin\//, "");
+  const ownOrigin = resolveOwnOriginOwnership(baseShort);
+  const isOwnOriginBranch = (branch: string, sha?: string): boolean => {
+    if (ownOrigin.trackedOriginBranch && branch === ownOrigin.trackedOriginBranch) return true;
+    if (ownOrigin.allowAncestorMatchFor && branch === ownOrigin.allowAncestorMatchFor) {
+      const tip =
+        sha !== undefined
+          ? sha
+          : (() => {
+              const r = runCommand("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`]);
+              return r.ok ? r.stdout.trim() : "";
+            })();
+      if (tip && runCommand("git", ["merge-base", "--is-ancestor", tip, "HEAD"]).ok) return true;
+    }
+    return false;
+  };
 
   // 1. The version-claim branches. FIRST try `git ls-remote --heads origin`:
   //    fresh remote data, zero local mutation. This scopes claims to branches
@@ -541,7 +716,7 @@ function fetchGitClaimed(
   const candidates: { branch: string; sha?: string }[] = [];
   if (lsTrusted) {
     for (const m of parsedHeads) {
-      if (m[2] === baseShort) continue;
+      if (m[2] === baseShort || isOwnOriginBranch(m[2], m[1])) continue;
       candidates.push({ branch: m[2], sha: m[1] });
     }
   } else {
@@ -564,7 +739,7 @@ function fetchGitClaimed(
       for (const ref of refs.stdout.split("\n").map((r) => r.trim()).filter(Boolean)) {
         if (ref.endsWith("/HEAD")) continue;
         const branch = ref.replace(/^origin\//, "");
-        if (branch === baseShort) continue;
+        if (branch === baseShort || isOwnOriginBranch(branch)) continue;
         candidates.push({ branch });
       }
     } else {
@@ -610,7 +785,7 @@ function fetchGitClaimed(
     // bounded) brings every missing tip local in a single round trip.
     spawnSync(
       "git",
-      ["fetch", "origin", ...pending.map((p) => `refs/heads/${p.branch}`), "--depth=1", "--no-tags"],
+      ["fetch", "--no-auto-maintenance", "origin", ...pending.map((p) => `refs/heads/${p.branch}`), "--depth=1", "--no-tags"],
       { encoding: "utf8", timeout: 15000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
     );
     // One unservable ref (dangling sha on the server) fails the WHOLE batch
@@ -626,7 +801,7 @@ function fetchGitClaimed(
         retries++;
         spawnSync(
           "git",
-          ["fetch", "origin", `refs/heads/${branch}`, "--depth=1", "--no-tags"],
+          ["fetch", "--no-auto-maintenance", "origin", `refs/heads/${branch}`, "--depth=1", "--no-tags"],
           { encoding: "utf8", timeout: 5000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
         );
         outcome = readClaim(branch, sha);
@@ -672,22 +847,127 @@ function fetchGitClaimed(
   return claims;
 }
 
+function normalizeValidatedVersion(raw: string): string | null {
+  const parsed = parseVersion(raw);
+  return parsed ? fmtVersion(parsed, versionWidth(raw)) : null;
+}
+
+function readGitVersionLocal(ref: string, versionPath: string): string | null {
+  const r = runCommand("git", ["show", `${ref}:${versionPath}`]);
+  if (!r.ok) return null;
+  return normalizeValidatedVersion(extractVersion(r.stdout, versionPath));
+}
+
+function sanitizeShipWarning(warning: string): string {
+  return warning
+    .replace(/^(PR #\d+: VERSION is malformed) \(.*\)$/s, "$1")
+    .replace(/^(MR !\d+: VERSION malformed) \(.*\)$/s, "$1")
+    .replace(/^(PR #\d+: VERSION fetch failed) \(.*\)(; .*)$/s, "$1$2")
+    .replace(/^((?:gh pr|glab mr) list failed): .*$/s, "$1")
+    .replace(/^origin\/.+?: (VERSION unreadable even after a targeted fetch — .*?)(?:\. Run .*|$)/s, "remote branch: $1");
+}
+
+function buildSummaryOutput(
+  out: Pick<Output, "version" | "claimed" | "offline" | "complete">,
+  branchVersion: string | null,
+): SummaryOutput {
+  return {
+    branch_version: branchVersion ? normalizeValidatedVersion(branchVersion) : null,
+    version: out.complete && out.version ? normalizeValidatedVersion(out.version) : null,
+    claimed_count: out.claimed.length,
+    offline: Boolean(out.offline),
+  };
+}
+
+function buildShipSummaryOutput(
+  out: Pick<Output, "version" | "offline" | "fallback" | "complete" | "unknown_claims" | "claimed" | "active_siblings" | "warnings">,
+): ShipSummaryOutput {
+  return {
+    version: out.version ? normalizeValidatedVersion(out.version) : null,
+    offline: Boolean(out.offline),
+    fallback: out.fallback,
+    complete: Boolean(out.complete),
+    unknown_claims: out.unknown_claims,
+    claimed: out.claimed.flatMap((c) => {
+      const v = normalizeValidatedVersion(c.version);
+      return v ? [{ pr: c.pr, version: v }] : [];
+    }),
+    active_siblings: out.active_siblings.flatMap((s) => {
+      const v = normalizeValidatedVersion(s.version);
+      return v ? [{ version: v }] : [];
+    }),
+    warnings: out.warnings.map(sanitizeShipWarning),
+  };
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  const redacted = args.summary || args.shipSummary;
   if (args.help) {
     console.log(
-      "Usage: gstack-next-version --base <branch> --bump <level> --current-version <X.Y.Z.W> [--workspace-root <path|null>] [--version-path <path>]",
+      "Usage: gstack-next-version --base <branch> --bump <level> --current-version <X.Y.Z.W> [--workspace-root <path|null>] [--version-path <path>] [--summary|--ship-summary]",
     );
     process.exit(0);
   }
   const warnings: string[] = [];
   const host = detectHost();
   const repoRoot = repoToplevel();
-  const versionPath = resolveVersionPath(args.versionPath, repoRoot);
-  const baseVersion = args.current || readBaseVersion(args.base, versionPath, repoRoot, warnings);
+  // One no-version signal (#2334, #2343): the same four-outcome resolution
+  // gstack-version-bump uses. No configured source → report no_version and
+  // allocate nothing; a broken configured source → stop with the reason.
+  const src = resolveVersionSource(repoRoot, args.versionPath);
+  if (src.outcome === "broken") {
+    console.error(
+      redacted
+        ? "Error: version source is broken."
+        : `Error: version source is broken: ${src.reason}. Fix that file or its pin (gstack never substitutes 0.0.0.0).`,
+    );
+    process.exit(2);
+  }
+  if (src.outcome !== "valid") {
+    const payload = args.summary
+      ? ({ branch_version: null, version: null, claimed_count: 0, offline: true } satisfies SummaryOutput)
+      : args.shipSummary
+        ? ({
+            version: null,
+            offline: true,
+            fallback: null,
+            complete: true,
+            unknown_claims: [],
+            claimed: [],
+            active_siblings: [],
+            warnings: [],
+          } satisfies ShipSummaryOutput)
+        : {
+            version: null,
+            no_version: true,
+            version_source: { outcome: src.outcome, path: src.path, reason: src.reason },
+            notice: noVersionNotice(src),
+            bump: args.bump,
+            warnings,
+          };
+    process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+    return;
+  }
+  const versionPath = src.path!;
+  let baseVersion: string;
+  if (args.current) {
+    baseVersion = args.current;
+  } else if (args.summary) {
+    const baseShort = args.base.replace(/^origin\//, "");
+    const localBase = readGitVersionLocal(`origin/${baseShort}`, versionPath);
+    if (!localBase) {
+      const payload: SummaryOutput = { branch_version: null, version: null, claimed_count: 0, offline: true };
+      process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+      return;
+    }
+    baseVersion = localBase;
+  } else {
+    baseVersion = readBaseVersion(args.base, versionPath, repoRoot, warnings);
+  }
   const baseParsed = parseVersion(baseVersion);
   if (!baseParsed) {
-    console.error(`Error: could not parse base version '${baseVersion}'`);
+    console.error(redacted ? "Error: could not parse base version." : `Error: could not parse base version '${baseVersion}'`);
     process.exit(2);
   }
   // The repo's own width governs everything downstream: a 3-digit repo must
@@ -705,8 +985,9 @@ async function main() {
 
   let claimed: ClaimedPR[] = [];
   let offline = false;
+  let unknownClaims: number[] = [];
   if (host === "github") {
-    ({ claimed, offline } = await fetchGithubClaimed(args.base, versionPath, excludePR, warnings));
+    ({ claimed, offline, unknownClaims } = await fetchGithubClaimed(args.base, versionPath, excludePR, warnings));
   } else if (host === "gitlab") {
     ({ claimed, offline } = await fetchGitlabClaimed(args.base, versionPath, excludePR, warnings));
   } else {
@@ -764,6 +1045,12 @@ async function main() {
     finalReason = `bumped past active sibling ${fmtVersion(highest, width)}`;
   }
 
+  const complete = unknownClaims.length === 0;
+  if (!complete) {
+    const provisional = `provisional pick: the VERSION claims of PR ${unknownClaims.map((n) => `#${n}`).join(", ")} are unknown, so ${fmtVersion(finalVersion, width)} is not a verified slot and may collide; rerun, then ask the coordinator before stamping`;
+    warnings.push(provisional);
+    if (!redacted) console.error(`gstack-next-version: ${provisional}`);
+  }
   const out: Output = {
     version: fmtVersion(finalVersion, width),
     current_version: args.current || baseVersion,
@@ -778,7 +1065,19 @@ async function main() {
     active_siblings: activeSiblings,
     reason: finalReason,
     warnings,
+    unknown_claims: unknownClaims,
+    complete,
   };
+  if (args.summary) {
+    const summary = buildSummaryOutput(out, readGitVersionLocal("HEAD", versionPath));
+    process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
+    return;
+  }
+  if (args.shipSummary) {
+    const summary = buildShipSummaryOutput(out);
+    process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
+    return;
+  }
   process.stdout.write(JSON.stringify(out, null, 2) + "\n");
 }
 
@@ -786,7 +1085,18 @@ async function main() {
 // from lib/version-source so existing importers of this module keep working
 // unchanged.
 export { parseVersion, fmtVersion, bumpVersion, cmpVersion, versionWidth, extractVersion };
-export { pickNextSlot, markActiveSiblings, resolveVersionPath, fetchGitClaimed };
+export {
+  pickNextSlot,
+  markActiveSiblings,
+  resolveVersionPath,
+  fetchGitClaimed,
+  fetchGithubClaimed,
+  buildSummaryOutput,
+  buildShipSummaryOutput,
+  sanitizeShipWarning,
+  normalizeValidatedVersion,
+  VERSION_FETCH_TIMEOUT_MS,
+};
 
 // Only run main() when invoked as a script, not when imported by tests.
 if (import.meta.main) {

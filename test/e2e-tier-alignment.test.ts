@@ -33,17 +33,17 @@ const TEST_DIR = import.meta.dir;
 // Both quote styles — a mechanical refactor to double quotes must not
 // silently drop a file from the invariant (fail-open is the defect class
 // this test exists to kill).
-const SELF_GATE_RE = /EVALS_TIER\s*===\s*['"](gate|periodic)['"]/g;
+const SELF_GATE_RE = /EVALS_TIER\s*===\s*['"](gate|periodic|marathon)['"]/g;
 // Consolidated gate helper (test/helpers/e2e-gate.ts). Both regexes stay
 // active: migrated files self-gate via `describeE2ETier('<tier>')` (or the
 // boolean form `e2eTierEnabled('<tier>')`), while stragglers still using the
 // raw predicate are caught by SELF_GATE_RE above. The tier argument maps to
 // the declared tier exactly like the raw predicate's tier literal did.
-const HELPER_GATE_RE = /\b(?:describeE2ETier|e2eTierEnabled)\(\s*['"](gate|periodic)['"]/g;
+const HELPER_GATE_RE = /\b(?:describeE2ETier|e2eTierEnabled)\(\s*['"](gate|periodic|marathon)['"]/g;
 
 /**
- * Ratchet, not amnesty (same contract as KNOWN_MATRIX_GAPS in
- * test/evals-workflow-matrix.test.ts): skill-e2e files that are named in NO
+ * Ratchet, not amnesty (the contract KNOWN_MATRIX_GAPS pioneered before the
+ * legacy eval matrix and its test retired): skill-e2e files that are named in NO
  * touchfiles dep list because no E2E map key exists for them. Every entry
  * carries a one-line reason. Do NOT add new files here — give the test an
  * E2E map key (touchfiles + tier) and register the file in its dep list.
@@ -51,14 +51,8 @@ const HELPER_GATE_RE = /\b(?:describeE2ETier|e2eTierEnabled)\(\s*['"](gate|perio
  * delete it. Target: empty set.
  */
 const KNOWN_UNREGISTERED = new Set([
-  // Standalone periodic self-gated probe; template-literal testNames (auq-consistency-${i}), no E2E map key — fail-open-safe, runs on every periodic sweep.
-  'test/skill-e2e-auq-consistency.test.ts',
   // Standalone periodic self-gated matrix; template-literal testNames (auq-matrix-${m.skill}), no E2E map key — fail-open-safe, runs on every periodic sweep.
   'test/skill-e2e-auq-matrix.test.ts',
-  // Standalone periodic self-gated A/B probe; template-literal testNames (auq-ab-${label}), no E2E map key — fail-open-safe, runs on every periodic sweep.
-  'test/skill-e2e-auq-verbose-vs-carved-ab.test.ts',
-  // bin-script pipeline test (spawns bun scripts, no model spend) that lives under the skill-e2e-* glob; no E2E map key exists for it.
-  'test/skill-e2e-memory-pipeline.test.ts',
 ]);
 
 describe('E2E tier alignment (touchfiles declaration vs test self-gate)', () => {
@@ -141,8 +135,8 @@ describe('E2E tier alignment (touchfiles declaration vs test self-gate)', () => 
     expect(misaligned).toEqual([]);
   });
 
-  // Ratchet cleanup enforcement (same contract as evals-workflow-matrix's
-  // burn-down test): a KNOWN_UNREGISTERED entry whose file was deleted, or
+  // Ratchet cleanup enforcement (same shrink-only contract as the retired
+  // matrix test's burn-down): a KNOWN_UNREGISTERED entry whose file was deleted, or
   // whose file is now named in a dep list, is stale — delete the entry so
   // the set can only shrink.
   test('KNOWN_UNREGISTERED holds only live, still-unregistered files', () => {
@@ -186,8 +180,8 @@ describe('E2E tier alignment (touchfiles declaration vs test self-gate)', () => 
       // Both self-gate shapes count: the raw predicate and the consolidated
       // helper (test/helpers/e2e-gate.ts documents this file as a consumer
       // that must recognize describeE2ETier/e2eTierEnabled).
-      const selfGated = /EVALS_TIER\s*===\s*['"](gate|periodic)['"]/.test(content)
-        || /\b(?:describeE2ETier|e2eTierEnabled)\(\s*['"](gate|periodic)['"]/.test(content);
+      const selfGated = /EVALS_TIER\s*===\s*['"](gate|periodic|marathon)['"]/.test(content)
+        || /\b(?:describeE2ETier|e2eTierEnabled)\(\s*['"](gate|periodic|marathon)['"]/.test(content);
       if (!usesNameSelection && selfGated) continue; // fail-open-safe standalone
 
       invisible.push(

@@ -40,19 +40,13 @@ describeIfSelected('Session Intelligence E2E', [
     run('git', ['add', '.']);
     run('git', ['commit', '-m', 'initial']);
 
-    // Copy bin scripts needed by timeline and checkpoint
-    const binDir = path.join(workDir, 'bin');
-    fs.mkdirSync(binDir, { recursive: true });
-    for (const script of [
-      'gstack-timeline-log', 'gstack-timeline-read', 'gstack-slug',
-      'gstack-learnings-log', 'gstack-learnings-search',
-    ]) {
-      const src = path.join(ROOT, 'bin', script);
-      if (fs.existsSync(src)) {
-        fs.copyFileSync(src, path.join(binDir, script));
-        fs.chmodSync(path.join(binDir, script), 0o755);
-      }
-    }
+    // The prompts send every bin call to ./bin/, and the skill preambles run
+    // gstack-skill-start and gstack-context-recovery, which call further bin
+    // scripts, so ./bin/ is the whole runtime bin directory.
+    fs.symlinkSync(path.join(ROOT, 'bin'), path.join(workDir, 'bin'), 'dir');
+    // gstack-timeline-log and gstack-learnings-log import ../lib/redact-engine.ts
+    // from beside ./bin/. A copy, not a symlink: the agent runs inside workDir.
+    fs.cpSync(path.join(ROOT, 'lib'), path.join(workDir, 'lib'), { recursive: true });
 
     // Compute slug (same logic as gstack-slug without git remote)
     slug = path.basename(workDir).replace(/[^a-zA-Z0-9._-]/g, '');
@@ -78,14 +72,14 @@ describeIfSelected('Session Intelligence E2E', [
 
     spawnSync(logBin, [JSON.stringify({
       skill: 'review', event: 'started', branch: 'main', session: 'test-1',
-    })], opts);
+    })], opts); // timeout via opts
     spawnSync(logBin, [JSON.stringify({
       skill: 'review', event: 'completed', branch: 'main',
       outcome: 'success', duration_s: 120, session: 'test-1',
-    })], opts);
+    })], opts); // timeout via opts
 
     // Read via gstack-timeline-read
-    const readResult = spawnSync(readBin, ['--branch', 'main'], opts);
+    const readResult = spawnSync(readBin, ['--branch', 'main'], opts); // timeout via opts
     const readOutput = readResult.stdout?.toString() || '';
 
     // Verify timeline.jsonl exists and has content
@@ -220,7 +214,7 @@ IMPORTANT:
     const result = await runSkillTest({
       prompt: `You are testing the /context-save skill. Follow these instructions to save a context file.
 
-${saveSection.slice(0, 2000)}
+${saveSection.slice(0, 4000)}
 
 IMPORTANT:
 - Use GSTACK_HOME="${gstackHome}" as an environment variable when running bin scripts.

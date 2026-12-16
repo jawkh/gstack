@@ -43,12 +43,13 @@ function run(argv: string[], opts: { env?: Record<string, string>; input?: strin
     encoding: 'utf-8',
     input: opts.input,
     cwd: ROOT,
+    timeout: 30_000,
   });
   return { stdout: res.stdout || '', stderr: res.stderr || '', status: res.status ?? -1 };
 }
 
 function git(args: string[], cwd?: string) {
-  const res = spawnSync('git', args, { cwd: cwd || tmpHome, encoding: 'utf-8' });
+  const res = spawnSync('git', args, { cwd: cwd || tmpHome, encoding: 'utf-8', timeout: 30_000 });
   return { stdout: res.stdout || '', stderr: res.stderr || '', status: res.status ?? -1 };
 }
 
@@ -77,7 +78,7 @@ function seedSpool(record: string): string {
 beforeEach(() => {
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-sync-home-'));
   bareRemote = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-sync-remote-'));
-  spawnSync('git', ['init', '--bare', '-q', '-b', 'main', bareRemote]);
+  spawnSync('git', ['init', '--bare', '-q', '-b', 'main', bareRemote], { timeout: 30_000 });
 });
 
 afterEach(() => {
@@ -198,6 +199,7 @@ describe('gstack-brain-enqueue', () => {
         const r = spawnSync(path.join(BIN, 'gstack-brain-enqueue'), [`file-${i}.jsonl`], {
           env: { ...process.env, GSTACK_HOME: tmpHome },
           encoding: 'utf-8',
+          timeout: 30_000,
         });
         resolve();
       }));
@@ -245,7 +247,7 @@ describe('gstack-jsonl-merge', () => {
     const lines = fs.readFileSync(ours, 'utf-8').trim().split('\n');
     expect(lines.length).toBe(3);
     // Order is deterministic (sha256 of each line).
-    const again = spawnSync(path.join(BIN, 'gstack-jsonl-merge'), [base, ours, theirs]);
+    const again = spawnSync(path.join(BIN, 'gstack-jsonl-merge'), [base, ours, theirs], { timeout: 30_000 });
     // (re-running doesn't change the order since same input → same output)
   });
 });
@@ -268,10 +270,160 @@ describe('init + sync + restore round-trip', () => {
     expect(cfg.stdout).toContain('gstack-jsonl-merge');
   });
 
+  test('the pre-commit hook init and restore write catches a JSON auth header with a Bearer prefix', () => {
+    for (const bin of ['gstack-artifacts-init', 'gstack-brain-restore']) {
+      const src = fs.readFileSync(path.join(BIN, bin), 'utf-8');
+      expect(src).toContain('cp "$SCRIPT_DIR/gstack-brain-secret-scan.py" "$(dirname "$HOOK")/gstack-brain-secret-scan.py"');
+      expect(src).toContain('SCAN="$(dirname "$0")/gstack-brain-secret-scan.py"');
+    }
+    const scanner = fs.readFileSync(path.join(BIN, 'gstack-brain-secret-scan.py'), 'utf-8');
+    expect(scanner).toContain('(Bearer |Basic |Token )?[A-Za-z0-9_./+=-]{16,}');
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    fs.mkdirSync(path.join(tmpHome, 'projects', 'p'), { recursive: true });
+    const token = ['Bearer ', 'abcd', 'efgh', 'ijkl', 'mnop', 'qrst'].join('');
+    fs.writeFileSync(path.join(tmpHome, 'projects/p/headers.json'), `{"authorization": "${token}"}\n`);
+    git(['add', '-f', 'projects/p/headers.json']);
+    const r = git(['commit', '-q', '-m', 'manual commit']);
+    expect(r.status).not.toBe(0);
+    expect(git(['log', '--oneline']).stdout).not.toContain('manual commit');
+  });
+
+  test('the pre-commit hook init and restore write holds a Stripe live key (brain-sync scan families)', () => {
+    const stripe = JSON.stringify({ leaked: 'sk_' + 'live_' + 'Q7d2Lm9Xr4Tb8Vn1Kp3Wz6Hc' }) + '\n';
+    const commitRefused = (home: string) => {
+      expect(fs.readFileSync(path.join(home, '.git/hooks/gstack-brain-secret-scan.py'), 'utf-8'))
+        .toBe(fs.readFileSync(path.join(BIN, 'gstack-brain-secret-scan.py'), 'utf-8'));
+      fs.mkdirSync(path.join(home, 'projects', 'p'), { recursive: true });
+      fs.writeFileSync(path.join(home, 'projects/p/learnings.jsonl'), stripe);
+      git(['add', '-f', 'projects/p/learnings.jsonl'], home);
+      const r = git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '-m', 'manual commit'], home);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain('stripe-live-key');
+      expect(git(['log', '--oneline'], home).stdout).not.toContain('manual commit');
+    };
+    expect(run(['gstack-artifacts-init', '--remote', bareRemote]).status).toBe(0);
+    commitRefused(tmpHome);
+    const machineB = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-machineB-'));
+    try {
+      expect(run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+      commitRefused(machineB);
+    } finally {
+      fs.rmSync(machineB, { recursive: true, force: true });
+    }
+  });
+
+  test('the pre-commit hook init and restore write refuses an AWS key in a binary file (GST-2292)', () => {
+    const body = Buffer.from('\0' + 'AKIA' + 'ABCDEFGHIJKLMNOP' + '\n', 'latin1');
+    const commitRefused = (home: string) => {
+      fs.mkdirSync(path.join(home, 'projects/p/ceo-plans'), { recursive: true });
+      fs.writeFileSync(path.join(home, 'projects/p/ceo-plans/note.md'), body);
+      git(['add', '-f', 'projects/p/ceo-plans/note.md'], home);
+      const r = git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '-m', 'manual commit'], home);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain('aws-access-key');
+    };
+    expect(run(['gstack-artifacts-init', '--remote', bareRemote]).status).toBe(0);
+    commitRefused(tmpHome);
+    const machineB = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-machineB-'));
+    try {
+      expect(run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+      commitRefused(machineB);
+    } finally {
+      fs.rmSync(machineB, { recursive: true, force: true });
+    }
+  });
+
+  test('the scanner flags a binary section it was not given the bytes of', () => {
+    const textDiff = path.join(tmpHome, 'text.diff');
+    const scan = (diff: string) => {
+      fs.writeFileSync(textDiff, diff);
+      return spawnSync('python3', [path.join(BIN, 'gstack-brain-secret-scan.py'), 'gate', '-', textDiff], { input: diff.replace(/^Binary files .*$|^GIT binary patch$/gm, ''), encoding: 'utf-8', timeout: 30_000 });
+    };
+    const header = 'diff --git a/n.md b/n.md\nnew file mode 100644\nindex 0000000..1111111\n';
+    for (const tail of ['Binary files /dev/null and b/n.md differ\n', 'GIT binary patch\nliteral 3\nKcmZ?wFaQ7m\n\n']) {
+      const r = scan(header + tail);
+      expect(r.status).toBe(3);
+      expect(r.stdout.trim()).toBe('binary-not-scanned');
+    }
+    const text = scan(header + '--- /dev/null\n+++ b/n.md\n@@ -0,0 +1 @@\n+Binary files are mentioned here\n');
+    expect(text.status).toBe(0);
+  });
+
+  // GST-2292 audit: the hook keeps scanning the plain diff main scanned (the
+  // user's diff.context and textconv drivers apply) beside the --text reading.
+  for (const [name, setup, body] of [
+    ['an AWS key on a context line that diff.context 5 shows', (home: string) => {
+      fs.writeFileSync(path.join(home, 'projects/p/ceo-plans/note.md'), '  AKIA' + 'ABCDEFGHIJKLMNOP\n1\n2\n3\nbefore\n');
+      git(['add', '-f', 'projects/p/ceo-plans/note.md'], home);
+      expect(git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '--no-verify', '-m', 'baseline'], home).status).toBe(0);
+      git(['config', 'diff.context', '5'], home);
+    }, '  AKIA' + 'ABCDEFGHIJKLMNOP\n1\n2\n3\nafter\n'],
+    ['an AWS key that only a textconv driver decodes', (home: string) => {
+      fs.writeFileSync(path.join(home, '.git/info/attributes'), 'projects/p/ceo-plans/note.md diff=audit\n');
+      git(['config', 'diff.audit.textconv', 'base64 -d'], home);
+    }, Buffer.from('AKIA' + 'ABCDEFGHIJKLMNOP\n').toString('base64') + '\n'],
+  ] as [string, (home: string) => void, string][]) {
+    test(`the pre-commit hook refuses ${name}`, () => {
+      expect(run(['gstack-artifacts-init', '--remote', bareRemote]).status).toBe(0);
+      fs.mkdirSync(path.join(tmpHome, 'projects/p/ceo-plans'), { recursive: true });
+      fs.mkdirSync(path.join(tmpHome, '.git/info'), { recursive: true });
+      setup(tmpHome);
+      fs.writeFileSync(path.join(tmpHome, 'projects/p/ceo-plans/note.md'), body);
+      git(['add', '-f', 'projects/p/ceo-plans/note.md']);
+      const r = git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '-m', 'manual commit']);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain('aws-access-key');
+    });
+  }
+
+  test('the pre-commit hook fails closed when its scanner is missing or fails', () => {
+    expect(run(['gstack-artifacts-init', '--remote', bareRemote]).status).toBe(0);
+    const hook = path.join(tmpHome, '.git/hooks/pre-commit');
+    const original = fs.readFileSync(hook, 'utf-8');
+    expect(original).toMatch(/^SCAN=.*$/m);
+    const failingScanner = path.join(tmpHome, '.git', 'failing-scan.py');
+    fs.writeFileSync(failingScanner, 'import sys\nsys.stdin.read()\nsys.exit(1)\n');
+    fs.mkdirSync(path.join(tmpHome, 'projects', 'p'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, 'projects/p/learnings.jsonl'), '{"insight":"nothing secret"}\n');
+    git(['add', '-f', 'projects/p/learnings.jsonl']);
+    for (const [scan, message] of [
+      [path.join(tmpHome, 'no-such-scanner.py'), 'secret scanner'],
+      [failingScanner, 'secret scan failed (exit 1)'],
+    ] as [string, string][]) {
+      fs.writeFileSync(hook, original.replace(/^SCAN=.*$/m, `SCAN='${scan}'`));
+      const r = git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '-m', 'manual commit']);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain(message);
+      expect(git(['log', '--oneline']).stdout).not.toContain('manual commit');
+    }
+  });
+
+  test('the pre-commit hook keeps scanning after the gstack install that wrote it is deleted', () => {
+    const install = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-install-'));
+    try {
+      fs.cpSync(BIN, path.join(install, 'bin'), { recursive: true });
+      expect(run([path.join(install, 'bin', 'gstack-artifacts-init'), '--remote', bareRemote]).status).toBe(0);
+    } finally {
+      fs.rmSync(install, { recursive: true, force: true });
+    }
+    const file = path.join(tmpHome, 'projects/p/learnings.jsonl');
+    const commit = () => {
+      git(['add', '-f', 'projects/p/learnings.jsonl']);
+      return git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '-m', 'manual commit']);
+    };
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{"insight":"nothing secret"}\n');
+    expect(commit().status).toBe(0);
+    fs.appendFileSync(file, JSON.stringify({ leaked: 'sk_' + 'live_' + 'Q7d2Lm9Xr4Tb8Vn1Kp3Wz6Hc' }) + '\n');
+    const r = commit();
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('stripe-live-key');
+  });
+
   test('refuses init on different remote', () => {
     run(['gstack-artifacts-init', '--remote', bareRemote]);
     const otherRemote = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-other-'));
-    spawnSync('git', ['init', '--bare', '-q', '-b', 'main', otherRemote]);
+    spawnSync('git', ['init', '--bare', '-q', '-b', 'main', otherRemote], { timeout: 30_000 });
     const r = run(['gstack-artifacts-init', '--remote', otherRemote]);
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('already a git repo pointing at');
@@ -288,8 +440,41 @@ describe('init + sync + restore round-trip', () => {
     const r = run(['gstack-brain-sync', '--once']);
     expect(r.status).toBe(0);
     // Check the remote got the commit.
-    const log = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8' });
+    const log = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8', timeout: 30_000 });
     expect(log.stdout).toMatch(/sync: 1 file/);
+  });
+
+  test('staged transcript pages stay queued without transcript consent; other classes still push', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    fs.mkdirSync(path.join(tmpHome, 'projects', 'p'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, 'projects/p/learnings.jsonl'),
+      '{"skill":"x","insight":"y","ts":"2026-04-22T10:00:00Z"}\n');
+    const page = 'transcripts/run-1-1/session.md';
+    fs.mkdirSync(path.join(tmpHome, 'transcripts', 'run-1-1'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, page), '# Session\n\nhello\n');
+    run(['gstack-brain-enqueue', 'projects/p/learnings.jsonl']);
+    run(['gstack-brain-enqueue', page]);
+    const remoteFiles = () =>
+      spawnSync('git', ['--git-dir=' + bareRemote, 'ls-tree', '-r', '--name-only', 'main'], { encoding: 'utf-8', timeout: 30_000 }).stdout;
+
+    expect(run(['gstack-brain-sync', '--once']).status).toBe(0);
+    expect(remoteFiles()).toContain('projects/p/learnings.jsonl');
+    expect(remoteFiles()).not.toContain(page);
+    expect(spoolText()).toContain(page);
+    expect(fs.existsSync(path.join(tmpHome, page))).toBe(true);
+
+    // A stored off or legacy value is not consent either.
+    for (const value of ['off', 'A']) {
+      fs.appendFileSync(path.join(tmpHome, 'config.yaml'), `transcript_ingest_mode: ${value}\n`);
+      expect(run(['gstack-brain-sync', '--once']).status).toBe(0);
+      expect(remoteFiles()).not.toContain(page);
+    }
+
+    expect(run(['gstack-config', 'set', 'transcript_ingest_mode', 'recent']).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once']).status).toBe(0);
+    expect(remoteFiles()).toContain(page);
+    expect(spoolText()).not.toContain(page);
   });
 
   test('restore round-trip: writes on machine A visible on machine B', () => {
@@ -311,7 +496,7 @@ describe('init + sync + restore round-trip', () => {
     const restored = fs.readFileSync(path.join(machineB, 'projects/myproj/learnings.jsonl'), 'utf-8');
     expect(restored).toContain('machine A wisdom');
     // Merge drivers re-registered on B.
-    const cfg = spawnSync('git', ['-C', machineB, 'config', '--get', 'merge.jsonl-append.driver'], { encoding: 'utf-8' });
+    const cfg = spawnSync('git', ['-C', machineB, 'config', '--get', 'merge.jsonl-append.driver'], { encoding: 'utf-8', timeout: 30_000 });
     expect(cfg.stdout).toContain('gstack-jsonl-merge');
     fs.rmSync(machineB, { recursive: true, force: true });
   });
@@ -329,6 +514,11 @@ describe('gstack-brain-sync secret scan', () => {
     ['pem-block', '-----BEGIN PRIVATE KEY-----'],
     ['jwt', 'eyJ0eXAiOiJKV1QiLCJh.eyJzdWIiOiIxMjM0NTY3.SflKxwRJSMeKKF30oGTbU'],
     ['bearer-json', '"authorization":"Bearer abcdef1234567890abcdef1234567890"'],
+    // GST-2196: redact-engine rates these HIGH; the scanner used to push them.
+    ['stripe-live-key', 'sk_' + 'live_' + 'Q7d2Lm9Xr4Tb8Vn1Kp3Wz6Hc'],
+    ['slack-token', 'xox' + 'b-' + '2384710293-4829103847-Zr8Qm2Lx7Vn4Tb'],
+    ['db-url-password', 'DATABASE_URL=postgres://app:' + 'Vq8zR2' + 'mLp7@db.internal.example.com:5432/prod'],
+    ['npm-token', 'npm_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'],
   ];
 
   for (const [name, content] of SECRETS) {
@@ -344,11 +534,231 @@ describe('gstack-brain-sync secret scan', () => {
       // No new commit should have been created.
       const log = git(['log', '--oneline']);
       expect(log.stdout.split('\n').filter(Boolean).length).toBeLessThanOrEqual(3);
-      // Status file should report blocked.
-      const status = JSON.parse(fs.readFileSync(path.join(tmpHome, '.brain-sync-status.json'), 'utf-8'));
-      expect(status.status).toBe('blocked');
+      // The flagged file is held back on its own (status held, not blocked):
+      // named with its scanner rule, never the matched text, and still queued.
+      const raw = fs.readFileSync(path.join(tmpHome, '.brain-sync-status.json'), 'utf-8');
+      const status = JSON.parse(raw);
+      expect(status.status).toBe('held');
+      expect(status.held_count).toBe(1);
+      expect(status.held.map((h: any) => h.path)).toEqual(['projects/p/learnings.jsonl']);
+      expect(raw).not.toContain(content.slice(0, 12));
+      expect(spoolText()).toContain('projects/p/learnings.jsonl');
     });
   }
+
+  // GST-2263: a hand-written row can hide a secret behind JSON escapes. The
+  // scan decodes JSON string values and scans them as well as the raw line.
+  const ESCAPED: [string, string][] = [
+    ['a \\u-escaped Stripe live key', '{"note":"sk_' + 'live_' + '\\u0051' + '7d2Lm9Xr4Tb8Vn1Kp3Wz6Hc"}'],
+    ['an auth header inside an escaped JSON string', '{"headers":"{\\"authorization\\": \\"Bearer ' + 'abcdef1234567890' + 'abcdef1234567890\\"}"}'],
+    ['an auth header whose key is \\u-escaped', '{"\\u0061uthorization":"Bearer ' + 'abcdef1234567890' + 'abcdef1234567890"}'],
+    ['an auth header whose Bearer prefix is \\u-escaped', '{"authorization":"\\u0042earer ' + 'abcdef1234567890' + 'abcdef1234567890"}'],
+  ];
+  for (const [name, row] of ESCAPED) {
+    test(`holds ${name}`, () => {
+      run(['gstack-artifacts-init', '--remote', bareRemote]);
+      run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+      fs.mkdirSync(path.join(tmpHome, 'projects', 'p'), { recursive: true });
+      fs.writeFileSync(path.join(tmpHome, 'projects/p/learnings.jsonl'), row + '\n');
+      run(['gstack-brain-enqueue', 'projects/p/learnings.jsonl']);
+      expect(run(['gstack-brain-sync', '--once']).status).toBe(0);
+      const status = JSON.parse(fs.readFileSync(path.join(tmpHome, '.brain-sync-status.json'), 'utf-8'));
+      expect(status.status).toBe('held');
+      expect(status.held.map((h: any) => h.path)).toEqual(['projects/p/learnings.jsonl']);
+      expect(spoolText()).toContain('projects/p/learnings.jsonl');
+    });
+  }
+
+  // GST-2263 audit: the scan reads the same diff lines main reads, context and
+  // headers included, so a secret that only lines up across an unchanged line
+  // or sits in a file name is still held.
+  test('a key renamed to authorization above an unchanged Bearer value is held', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const rel = 'projects/p/ceo-plans/headers.md';
+    fs.mkdirSync(path.join(tmpHome, 'projects/p/ceo-plans'), { recursive: true });
+    const value = '  "Bearer ' + 'abcdef1234567890' + 'abcdef1234567890"\n';
+    fs.writeFileSync(path.join(tmpHome, rel), '{\n  "note":\n' + value + '}\n');
+    run(['gstack-brain-enqueue', rel]);
+    expect(run(['gstack-brain-sync', '--once']).status).toBe(0);
+    const statusJson = () => JSON.parse(fs.readFileSync(path.join(tmpHome, '.brain-sync-status.json'), 'utf-8'));
+    expect(statusJson().held_count ?? 0).toBe(0);
+
+    fs.writeFileSync(path.join(tmpHome, rel), '{\n  "authorization":\n' + value + '}\n');
+    run(['gstack-brain-enqueue', rel]);
+    expect(run(['gstack-brain-sync', '--once']).status).toBe(0);
+    expect(statusJson().status).toBe('held');
+    expect(statusJson().held.map((h: any) => h.path)).toEqual([rel]);
+  });
+
+  // GST-2292: git prints "Binary files ... differ" for a file with a NUL byte
+  // instead of its bytes, so the scan has to read the bytes some other way.
+  function syncFile(rel: string, body: string | Buffer, env?: Record<string, string>) {
+    fs.mkdirSync(path.dirname(path.join(tmpHome, rel)), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, rel), body);
+    run(['gstack-brain-enqueue', rel]);
+    expect(run(['gstack-brain-sync', '--once'], { env }).status).toBe(0);
+    return JSON.parse(fs.readFileSync(path.join(tmpHome, '.brain-sync-status.json'), 'utf-8'));
+  }
+  const remoteFiles = () =>
+    spawnSync('git', ['--git-dir=' + bareRemote, 'ls-tree', '-r', '--name-only', 'main'], { encoding: 'utf-8', timeout: 30_000 }).stdout;
+  const AWS_KEY = 'AKIA' + 'ABCDEFGHIJKLMNOP';
+  const BINARY_CASES: [string, Buffer][] = [
+    ['a NUL byte', Buffer.from('\0' + AWS_KEY + '\n', 'latin1')],
+    ['UTF-16LE text', Buffer.from('note ' + AWS_KEY + '\n', 'utf16le')],
+    ['UTF-16BE text', Buffer.from('note ' + AWS_KEY + '\n', 'utf16le').swap16()],
+  ];
+  for (const [name, body] of BINARY_CASES) {
+    test(`an AWS key in a file git calls binary (${name}) is held`, () => {
+      run(['gstack-artifacts-init', '--remote', bareRemote]);
+      run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+      const rel = 'projects/p/ceo-plans/note.md';
+      const status = syncFile(rel, body);
+      expect(status.status).toBe('held');
+      expect(status.held.map((h: any) => h.path)).toEqual([rel]);
+      expect(remoteFiles()).not.toContain(rel);
+    });
+  }
+
+  test('an AWS key added to a clean binary file that already synced is held', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const rel = 'projects/p/ceo-plans/note.md';
+    const clean = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0xff, 0x00, 0x10]);
+    const first = syncFile(rel, clean);
+    expect(first.held_count ?? 0).toBe(0);
+    expect(remoteFiles()).toContain(rel);
+    const second = syncFile(rel, Buffer.concat([clean, Buffer.from('\n' + AWS_KEY + '\0', 'latin1')]));
+    expect(second.status).toBe('held');
+    expect(second.held.map((h: any) => h.path)).toEqual([rel]);
+    const shown = spawnSync('git', ['--git-dir=' + bareRemote, 'show', 'main:' + rel], { timeout: 30_000 }).stdout as Buffer;
+    expect(shown.toString('latin1')).not.toContain(AWS_KEY);
+  });
+
+  test('a Bearer value added under an unchanged authorization key is held', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const rel = 'projects/p/ceo-plans/headers.md';
+    const first = syncFile(rel, '{\n  "authorization":\n}\n');
+    expect(first.held_count ?? 0).toBe(0);
+    const value = '  "Bearer ' + 'abcdef1234567890' + 'abcdef1234567890"\n';
+    const second = syncFile(rel, '{\n  "authorization":\n' + value + '}\n');
+    expect(second.status).toBe('held');
+    expect(second.held.map((h: any) => h.path)).toEqual([rel]);
+  });
+
+  test('a Bearer value added under an unchanged authorization key in UTF-16 text is held', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const rel = 'projects/p/ceo-plans/headers.md';
+    const first = syncFile(rel, Buffer.from('{\n  "authorization":\n}\n', 'utf16le'));
+    expect(first.held_count ?? 0).toBe(0);
+    const value = '  "Bearer ' + 'abcdef1234567890' + 'abcdef1234567890"\n';
+    const second = syncFile(rel, Buffer.from('{\n  "authorization":\n' + value + '}\n', 'utf16le'));
+    expect(second.status).toBe('held');
+    expect(second.held.map((h: any) => h.path)).toEqual([rel]);
+  });
+
+  test('a Bearer value added under an unchanged authorization key is held when git diff.context is 0', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const env = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'diff.context', GIT_CONFIG_VALUE_0: '0' };
+    const rel = 'projects/p/ceo-plans/headers.md';
+    const first = syncFile(rel, '{\n  "authorization":\n}\n', env);
+    expect(first.held_count ?? 0).toBe(0);
+    const value = '  "Bearer ' + 'abcdef1234567890' + 'abcdef1234567890"\n';
+    const second = syncFile(rel, '{\n  "authorization":\n' + value + '}\n', env);
+    expect(second.status).toBe('held');
+    expect(second.held.map((h: any) => h.path)).toEqual([rel]);
+  });
+
+  // GST-2292 audit: the scan keeps main's plain diff as one reading, so a
+  // larger diff.context or a textconv driver still shows it what main saw.
+  test('an AWS key on an unchanged line that the user\'s diff.context 5 shows is held', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const rel = 'projects/p/ceo-plans/note.md';
+    fs.mkdirSync(path.join(tmpHome, 'projects/p/ceo-plans'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, rel), '  ' + AWS_KEY + '\n1\n2\n3\nbefore\n');
+    git(['add', '-f', rel]);
+    expect(git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '--no-verify', '-m', 'baseline']).status).toBe(0);
+    git(['config', 'diff.context', '5']);
+    const status = syncFile(rel, '  ' + AWS_KEY + '\n1\n2\n3\nafter\n');
+    expect(status.status).toBe('held');
+    expect(status.held.map((h: any) => h.path)).toEqual([rel]);
+  });
+
+  test('a \\u-escaped AWS key in a UTF-16 JSON file is held', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const rel = 'projects/p/ceo-plans/note.md';
+    const status = syncFile(rel, Buffer.from('{"k":"\\u0041KIA' + 'ABCDEFGHIJKLMNOP"}\n', 'utf16le'));
+    expect(status.status).toBe('held');
+    expect(status.held.map((h: any) => h.path)).toEqual([rel]);
+    expect(remoteFiles()).not.toContain(rel);
+  });
+
+  test('the scan files that hold staged bytes are private to the user', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const shimDir = path.join(tmpHome, 'shim');
+    const modes = path.join(tmpHome, 'scan-modes.txt');
+    fs.mkdirSync(shimDir, { recursive: true });
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8', timeout: 30_000 }).stdout.trim();
+    fs.writeFileSync(path.join(shimDir, 'git'), `#!/bin/sh\n"${realGit}" "$@"\nrc=$?\nfor f in "${tmpHome}"/brain-sync-paths.*.scan.diff "${tmpHome}"/brain-sync-paths.*.scan.text; do [ -f "$f" ] && ls -ln "$f" | cut -c1-10 >> '${modes}'; done\nexit $rc\n`, { mode: 0o755 });
+    const status = syncFile('projects/p/ceo-plans/note.md', '# a plan\n', { PATH: shimDir + path.delimiter + process.env.PATH, TMPDIR: tmpHome });
+    expect(status.held_count ?? 0).toBe(0);
+    const seen = fs.readFileSync(modes, 'utf-8').split('\n').filter(Boolean);
+    expect(seen.length).toBeGreaterThan(0);
+    expect([...new Set(seen)]).toEqual(['-rw-------']);
+  });
+
+  test('an AWS key that only a configured textconv driver decodes is held', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const rel = 'projects/p/ceo-plans/note.md';
+    fs.mkdirSync(path.join(tmpHome, '.git/info'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, '.git/info/attributes'), rel + ' diff=audit\n');
+    git(['config', 'diff.audit.textconv', 'base64 -d']);
+    const status = syncFile(rel, Buffer.from(AWS_KEY + '\n').toString('base64') + '\n');
+    expect(status.status).toBe('held');
+    expect(status.held.map((h: any) => h.path)).toEqual([rel]);
+    expect(remoteFiles()).not.toContain(rel);
+  });
+
+  test('a clean file whose name is an AWS access key is held', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    const rel = 'projects/p/ceo-plans/' + 'AKIA' + 'ABCDEFGHIJKLMNOP' + '.md';
+    fs.mkdirSync(path.join(tmpHome, 'projects/p/ceo-plans'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, rel), '# a plan\n');
+    run(['gstack-brain-enqueue', rel]);
+    expect(run(['gstack-brain-sync', '--once']).status).toBe(0);
+    const status = JSON.parse(fs.readFileSync(path.join(tmpHome, '.brain-sync-status.json'), 'utf-8'));
+    expect(status.status).toBe('held');
+    expect(status.held.map((h: any) => h.path)).toEqual([rel]);
+  });
+
+  test('prose about tokens and passwords and placeholder database urls still sync', () => {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', 'full']);
+    fs.mkdirSync(path.join(tmpHome, 'projects', 'p'), { recursive: true });
+    const rows = [
+      { insight: 'Rotate the npm token before release; the Slack bot token and the password live in the vault' },
+      { insight: 'DATABASE_URL=postgres://app:PASSWORD@host/db or postgres://app:${DB_PASSWORD}@db/prod' },
+      { insight: 'local dev uses postgres://postgres:postgres@localhost:5432/app' },
+      { insight: 'cache is redis://localhost:6379', owner: 'ops@team.example.com' },
+      { insight: 'test keys look like sk_' + 'live_' + 'EXAMPLEEXAMPLEEXAMPLEEXAMPLE' },
+    ];
+    fs.writeFileSync(path.join(tmpHome, 'projects/p/learnings.jsonl'),
+      rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    run(['gstack-brain-enqueue', 'projects/p/learnings.jsonl']);
+    expect(run(['gstack-brain-sync', '--once']).status).toBe(0);
+    const status = JSON.parse(fs.readFileSync(path.join(tmpHome, '.brain-sync-status.json'), 'utf-8'));
+    expect(status.held_count ?? 0).toBe(0);
+    const log = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8', timeout: 30_000 });
+    expect(log.stdout).toMatch(/sync: 1 file/);
+  });
 
   test('--skip-file unblocks specific file', () => {
     run(['gstack-artifacts-init', '--remote', bareRemote]);
@@ -364,6 +774,1279 @@ describe('gstack-brain-sync secret scan', () => {
     run(['gstack-brain-enqueue', leakPath]);
     const skip = fs.readFileSync(path.join(tmpHome, '.brain-skip.txt'), 'utf-8');
     expect(skip).toContain(leakPath);
+  });
+});
+
+// ---------------------------------------------------------------
+// Per-file hold: a flagged file is held back on its own (with its coupled
+// group) and stays queued, the rest syncs, and every failure that used to be
+// silent lands in the status file. Contributor regression tests from
+// PR #3055 (@v639dragoon) are adapted here to the rewritten drain.
+// ---------------------------------------------------------------
+describe('gstack-brain-sync per-file hold', () => {
+  const FLAGGED = 'projects/p/learnings.jsonl';
+  const CLEAN = 'projects/p/ceo-plans/clean.md';
+  const LOG = 'projects/p/decisions.jsonl';
+  const SNAP = 'projects/p/decisions.active.json';
+  const TOKEN = ['ghp', 'abcdefghij1234567890abcdef1234567890'].join('_');
+  const SELF = path.join(BIN, 'gstack-brain-sync');
+  const statusRaw = () => fs.readFileSync(path.join(tmpHome, '.brain-sync-status.json'), 'utf-8');
+  const statusJson = () => JSON.parse(statusRaw());
+  const remoteFiles = () =>
+    spawnSync('git', ['--git-dir=' + bareRemote, 'ls-tree', '-r', '--name-only', 'main'], { encoding: 'utf-8', timeout: 30_000 }).stdout;
+  const remoteLog = () =>
+    spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8', timeout: 30_000 }).stdout;
+  const remoteShow = (p: string) =>
+    spawnSync('git', ['--git-dir=' + bareRemote, 'show', `main:${p}`], { encoding: 'utf-8', timeout: 30_000 });
+  const staged = () => git(['diff', '--cached', '--name-only']).stdout.trim();
+  const drain = (env: Record<string, string> = {}) => run(['gstack-brain-sync', '--once'], { env });
+
+  function init(mode = 'full') {
+    run(['gstack-artifacts-init', '--remote', bareRemote]);
+    run(['gstack-config', 'set', 'artifacts_sync_mode', mode]);
+    fs.mkdirSync(path.join(tmpHome, 'projects/p/ceo-plans'), { recursive: true });
+  }
+  function write(p: string, body: string, enqueue = true) {
+    fs.mkdirSync(path.dirname(path.join(tmpHome, p)), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, p), body);
+    if (enqueue) run(['gstack-brain-enqueue', p]);
+  }
+  const decide = (id: string) => JSON.stringify({ id, kind: 'decide', decision: `d ${id}`, scope: 'repo', date: `2026-10-0${id.length}`, source: 'user' });
+  function writeDecisions(ids: string[], snapIds = ids, snapExtra = '') {
+    write(SNAP, JSON.stringify(snapIds.map((id) => ({ id, kind: 'decide', note: snapExtra }))), false);
+    write(LOG, ids.map(decide).join('\n') + '\n');
+  }
+  /** A PATH shim in front of the real git: logs every call, optionally
+   *  injects one fault. Fault injection reaches the drain's fail-closed paths,
+   *  which a correct git never takes. */
+  function gitShim(fault = ''): { env: Record<string, string>; calls: () => string[] } {
+    const dir = fs.mkdtempSync(path.join(tmpHome, 'shim-'));
+    const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8', timeout: 30_000 }).stdout.trim();
+    const log = path.join(dir, 'calls.log');
+    fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\n${fault}\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    return {
+      env: { PATH: `${dir}${path.delimiter}${process.env.PATH}` },
+      calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf-8').split('\n').filter(Boolean) : []),
+    };
+  }
+
+  test('one flagged file is held back; the clean file still syncs and status is held', () => {
+    init();
+    write(FLAGGED, `{"gh":"${TOKEN}"}\n`);
+    write(CLEAN, '# a plan\n');
+    expect(drain().status).toBe(0);
+    expect(remoteFiles()).toContain(CLEAN);
+    expect(remoteFiles()).not.toContain(FLAGGED);
+    expect(remoteLog()).toMatch(/sync: 1 file/);
+    expect(staged()).toBe('');
+    expect(spoolText()).toContain(FLAGGED);
+    expect(spoolText()).not.toContain(CLEAN);
+    const s = statusJson();
+    expect(s.status).toBe('held');
+    expect(s.held_count).toBe(1);
+    expect(s.drainable).toBe(0);
+    expect(s.last_push_at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    expect(s.last_drain_at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    expect(s.held).toHaveLength(1);
+    expect(s.held[0].path).toBe(FLAGGED);
+    expect(s.held[0].rule).toBe('github-token');
+    expect(s.held[0].dependents).toEqual([]);
+    // Both fixes, with the absolute helper path; skip is permanent and reversible.
+    expect(s.held[0].fixes[0]).toContain(`edit ${FLAGGED}`);
+    expect(s.held[0].fixes[1]).toContain(`${SELF} --skip-file ${FLAGGED}`);
+    expect(s.held[0].fixes[1]).toContain('permanently');
+    expect(s.held[0].fixes[1]).toContain(`${SELF} --unskip-file ${FLAGGED}`);
+    // The matched text appears nowhere in the status.
+    expect(statusRaw()).not.toContain('ghp_');
+    // --status prints the held array.
+    expect(run(['gstack-brain-sync', '--status']).stdout).toContain(`"path": "${FLAGGED}"`);
+  });
+
+  test('a held file is re-scanned every drain and clears once its content is edited', () => {
+    init();
+    write(FLAGGED, `{"gh":"${TOKEN}"}\n`);
+    drain();
+    drain();
+    expect(statusJson().status).toBe('held');
+    expect(spoolFiles()).toHaveLength(1);
+    write(FLAGGED, '{"gh":"rotated and removed"}\n');
+    drain();
+    const s = statusJson();
+    expect(s.status).toBe('ok');
+    expect(s.held).toEqual([]);
+    expect(s.held_count).toBe(0);
+    expect(remoteFiles()).toContain(FLAGGED);
+    expect(spoolFiles()).toEqual([]);
+  });
+
+  test('--skip-file clears a hold permanently and --unskip-file resumes syncing', () => {
+    init();
+    write(FLAGGED, `{"gh":"${TOKEN}"}\n`);
+    drain();
+    expect(run(['gstack-brain-sync', '--skip-file', FLAGGED]).stdout).toContain(`--unskip-file ${FLAGGED}`);
+    drain();
+    expect(statusJson().status).toBe('idle');
+    expect(statusJson().held_count).toBe(0);
+    expect(spoolFiles()).toEqual([]);
+    expect(remoteFiles()).not.toContain(FLAGGED);
+
+    write(FLAGGED, '{"gh":"clean now"}\n', false);
+    const r = run(['gstack-brain-sync', '--unskip-file', FLAGGED]);
+    expect(r.stdout).toContain(`removed from skip list: ${FLAGGED}`);
+    expect(fs.readFileSync(path.join(tmpHome, '.brain-skip.txt'), 'utf-8')).not.toContain(FLAGGED);
+    expect(spoolText()).toContain(FLAGGED);
+    drain();
+    expect(statusJson().status).toBe('ok');
+    expect(remoteFiles()).toContain(FLAGGED);
+    expect(run(['gstack-brain-sync', '--unskip-file', FLAGGED]).stdout).toContain('not in skip list');
+  });
+
+  test('undecodable bytes next to a secret cannot pass the scan as clean', () => {
+    init();
+    fs.writeFileSync(path.join(tmpHome, FLAGGED), Buffer.concat([Buffer.from('{"bin":"'), Buffer.from([0xff, 0xfe, 0xc3]), Buffer.from(`","gh":"${TOKEN}"}\n`)]));
+    run(['gstack-brain-enqueue', FLAGGED]);
+    write(CLEAN, '# a plan\n');
+    drain();
+    expect(remoteFiles()).not.toContain(FLAGGED);
+    expect(remoteFiles()).toContain(CLEAN);
+    expect(statusJson().status).toBe('held');
+  });
+
+  test('a re-scan that still flags after the hold falls back to blocked: nothing committed, queue kept', () => {
+    init();
+    write(FLAGGED, `{"gh":"${TOKEN}"}\n`);
+    write(CLEAN, '# a plan\n');
+    const before = git(['rev-list', '--count', 'HEAD']).stdout.trim();
+    // git "succeeds" at unstaging the held file without doing it.
+    const shim = gitShim(`case "$*" in *"reset -q HEAD --pathspec-from-file=-"*) cat >/dev/null; exit 0 ;; esac`);
+    expect(drain(shim.env).status).toBe(0);
+    const s = statusJson();
+    expect(s.status).toBe('blocked');
+    expect(s.message).toContain('re-scan');
+    expect(statusRaw()).not.toContain('ghp_');
+    expect(git(['rev-list', '--count', 'HEAD']).stdout.trim()).toBe(before);
+    expect(staged()).toBe('');
+    expect(spoolText()).toContain(FLAGGED);
+    expect(spoolText()).toContain(CLEAN);
+    expect(remoteFiles()).not.toContain(CLEAN);
+  });
+
+  test('findings the scanner cannot attribute to files block the drain (fail closed)', () => {
+    init();
+    write(CLEAN, '# a plan\n');
+    const shim = gitShim(`case "$*" in *"--name-only"*) '${spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8', timeout: 30_000 }).stdout.trim()}' "$@"; printf 'extra\\0'; exit 0 ;; esac`);
+    drain(shim.env);
+    expect(statusJson().status).toBe('blocked');
+    expect(staged()).toBe('');
+    expect(remoteFiles()).not.toContain(CLEAN);
+    expect(spoolText()).toContain(CLEAN);
+  });
+
+  _test('1,000 queued paths are attributed in one scanner pass and staged in one add', () => {
+    init();
+    for (let i = 0; i < 1000; i++) {
+      const flagged = i % 400 === 7;
+      fs.writeFileSync(path.join(tmpHome, `projects/p/ceo-plans/plan-${i}.md`), flagged ? `token ${TOKEN}\n` : `# plan ${i}\n`);
+      seedSpool(`{"file":"projects/p/ceo-plans/plan-${i}.md","ts":"t"}`);
+    }
+    const shim = gitShim();
+    expect(drain(shim.env).status).toBe(0);
+    const s = statusJson();
+    expect(s.status).toBe('held');
+    expect(s.held.map((h: any) => h.path).sort()).toEqual(
+      ['projects/p/ceo-plans/plan-407.md', 'projects/p/ceo-plans/plan-7.md', 'projects/p/ceo-plans/plan-807.md'],
+    );
+    expect(remoteLog()).toMatch(/sync: 997 file/);
+    const calls = shim.calls();
+    expect(calls.filter((c) => / add /.test(` ${c} `)).length).toBe(1);
+    // attribution diffs (plain and --text, GST-2292) + name list + post-hold
+    // re-scan diffs (plain and --text) + empty-diff check
+    expect(calls.filter((c) => c.includes('diff --cached')).length).toBeLessThanOrEqual(6);
+    expect(spoolFiles()).toHaveLength(3);
+  }, 120_000);
+
+  test('successful add without an index entry keeps the queue and refuses publication', () => {
+    init();
+    write(CLEAN, '# queued plan\n');
+    const before = git(['rev-parse', 'HEAD']).stdout;
+    const shim = gitShim('case " $* " in *" add "*) exit 0;; esac');
+    expect(drain(shim.env).status).toBe(0);
+    expect(statusJson().status).toBe('error');
+    expect(statusJson().message).toContain('staged artifact validation refused');
+    expect(spoolText()).toContain(CLEAN);
+    expect(git(['rev-parse', 'HEAD']).stdout).toBe(before);
+    expect(remoteFiles()).not.toContain(CLEAN);
+  });
+
+  test('assume-unchanged cannot silently acknowledge stale indexed content', () => {
+    init();
+    write(CLEAN, '# first version\n');
+    drain();
+    expect(git(['update-index', '--assume-unchanged', CLEAN]).status).toBe(0);
+    write(CLEAN, '# second version\n');
+    expect(drain().status).toBe(0);
+    expect(statusJson().status).toBe('error');
+    expect(spoolText()).toContain(CLEAN);
+    expect(remoteShow(CLEAN).stdout).toBe('# first version\n');
+  });
+
+  test('unrelated staged entries are preserved and never included in a sync commit', () => {
+    init();
+    write(CLEAN, '# queued plan\n');
+    const extra = 'projects/p/ceo-plans/manual.md';
+    write(extra, '# manually staged\n', false);
+    expect(git(['add', '-f', '--', extra]).status).toBe(0);
+    const result = drain();
+    expect(result.status).toBe(0);
+    expect(statusJson().status).toBe('error');
+    expect(spoolText()).toContain(CLEAN);
+    expect(staged()).toContain(extra);
+    expect(staged()).toContain(CLEAN);
+    expect(remoteFiles()).not.toContain(extra);
+    expect(remoteFiles()).not.toContain(CLEAN);
+  });
+
+  test('staged content verification respects Git clean conversion', () => {
+    init();
+    fs.writeFileSync(path.join(tmpHome, '.gitattributes'), '*.md text eol=lf\n');
+    write(CLEAN, '# CRLF plan\r\n');
+    expect(drain().status).toBe(0);
+    expect(statusJson().status).toBe('ok');
+    expect(remoteShow(CLEAN).stdout).toBe('# CRLF plan\n');
+    expect(spoolFiles()).toHaveLength(0);
+  });
+
+  function seedIndexedPaths(paths: string[]) {
+    const oid = spawnSync('git', ['-C', tmpHome, 'hash-object', '-w', '--stdin'], {
+      input: '# historical artifact\n', encoding: 'utf-8', timeout: 30_000,
+    });
+    expect(oid.status).toBe(0);
+    for (const p of paths) {
+      expect(git(['update-index', '--add', '--cacheinfo', `100644,${oid.stdout.trim()},${p}`]).status).toBe(0);
+    }
+    expect(git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'historical paths']).status).toBe(0);
+    expect(git(['push', '-q', 'origin', 'HEAD']).status).toBe(0);
+  }
+
+  for (const [oldPath, newPath] of [
+    ['projects/P/ceo-plans/old.md', CLEAN],
+    ['projects/p/ceo-plans/Foo/old.md', 'projects/p/ceo-plans/foo/new.md'],
+    ['projects/Straße/ceo-plans/old.md', 'projects/STRASSE/ceo-plans/new.md'],
+  ]) {
+    test(`a new casefold prefix alias is held, never staged: ${oldPath}`, () => {
+      init();
+      // Create the historical tree directly so this works on either a case-
+      // sensitive or insensitive host, without materializing conflicting dirs.
+      seedIndexedPaths([oldPath]);
+      expect(git(['config', 'core.ignorecase', 'false']).status).toBe(0);
+      write(newPath, '# queued plan\n');
+      const before = git(['rev-parse', 'HEAD']).stdout;
+      expect(drain().status).toBe(0);
+      const s = statusJson();
+      expect(s.status).toBe('collision');
+      expect(s.case_held).toBe(1);
+      expect(spoolText()).toContain(newPath);
+      expect(git(['rev-parse', 'HEAD']).stdout).toBe(before);
+      expect(remoteFiles()).not.toContain(newPath);
+      expect(staged()).toBe('');
+    });
+  }
+
+  test('an unchanged historical collision does not block an unrelated artifact', () => {
+    init();
+    seedIndexedPaths(['projects/OLD/ceo-plans/a.md', 'projects/old/ceo-plans/b.md']);
+    write(CLEAN, '# independent plan\n');
+    expect(drain().status).toBe(0);
+    expect(statusJson().status).toBe('ok');
+    expect(statusJson().case_held).toBe(0);
+    expect(statusJson().case_names).toBe('OLD,old');
+    expect(remoteFiles()).toContain(CLEAN);
+    expect(spoolFiles()).toHaveLength(0);
+  });
+
+  // #3220: two spellings of one project are both tracked (a case-sensitive
+  // producer committed both). A write to either is held instead of staged, so
+  // a case-insensitive checkout cannot record it under the other spelling and
+  // report ok; every other file still syncs.
+  const WS_UPPER = 'projects/Example_Workspace/learnings.jsonl';
+  const WS_LOWER = 'projects/Example_workspace/learnings.jsonl';
+  test('#3220: a write into a tracked case-colliding project is held; the rest syncs and nothing reports success', () => {
+    init();
+    seedIndexedPaths([WS_UPPER, WS_LOWER]);
+    write(WS_LOWER, '{"key":"c","insight":"new on mac"}\n');
+    write(CLEAN, '# independent plan\n');
+    const result = drain();
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain('differs only by letter case (Example_Workspace,Example_workspace)');
+    expect(remoteFiles()).toContain(CLEAN);
+    expect(remoteShow(WS_LOWER).stdout).toBe('# historical artifact\n');
+    expect(staged()).toBe('');
+    expect(spoolText()).toContain(WS_LOWER);
+    expect(spoolText()).not.toContain(CLEAN);
+    const s = statusJson();
+    expect(s.status).toBe('collision');
+    expect(s.case_held).toBe(1);
+    expect(s.case_names).toBe('Example_Workspace,Example_workspace');
+    expect(s.message).toContain(WS_LOWER);
+    expect(s.message).toContain('docs/troubleshooting.md#artifact-case-collision');
+    expect(run(['gstack-brain-sync', '--attention']).stdout.trim()).toBe(
+      `ARTIFACTS_SYNC: attention: case-collision held=1 names=Example_Workspace,Example_workspace. Artifact paths differ only by letter case, which a Mac or Windows disk stores as one file; sync holds 1 queued file(s) under them and syncs everything else. Repair: https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md#artifact-case-collision. See the paths: ${SELF} --status`,
+    );
+    // Held, not dropped: the next drain holds it again and still never says ok.
+    expect(drain().status).toBe(0);
+    expect(statusJson().status).toBe('collision');
+    expect(spoolText()).toContain(WS_LOWER);
+  });
+
+  test('publish-removals refuses to push a retained commit that adds a case alias', () => {
+    init();
+    const victim = 'projects/other/ceo-plans/remove.md';
+    seedIndexedPaths(['projects/P/ceo-plans/old.md', victim]);
+    write('projects/P/ceo-plans/old.md', '# historical artifact\n', false);
+    const alias = 'projects/p/ceo-plans/local.md';
+    write(alias, '# unsafe local alias\n', false);
+    expect(git(['add', '-f', '--', alias]).status).toBe(0);
+    expect(git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'retained local alias']).status).toBe(0);
+    expect(drain().status).toBe(0);
+    expect(statusJson().status).toBe('error');
+    expect(run(['gstack-brain-sync', '--publish-removals', '--yes']).status).toBe(1);
+    expect(remoteFiles()).not.toContain(alias);
+    expect(remoteFiles()).toContain(victim);
+  });
+
+  test('the cached outgoing verdict is re-checked when the remote baseline moves', () => {
+    init();
+    const initial = git(['rev-parse', 'HEAD']).stdout.trim();
+    seedIndexedPaths(['projects/MyApp/ceo-plans/a.md', 'projects/myapp/ceo-plans/b.md']);
+    expect(drain().status).toBe(0);
+    expect(statusJson().status).not.toBe('error');
+    expect(git(['--git-dir=' + bareRemote, 'update-ref', 'refs/heads/main', initial]).status).toBe(0);
+    expect(git(['fetch', '-q', 'origin']).status).toBe(0);
+    expect(drain().status).toBe(0);
+    expect(statusJson().status).toBe('error');
+    expect(statusJson().case_names).toBe('MyApp,myapp');
+  });
+
+  test('a tracked spelling keeps syncing while only the new case alias is held', () => {
+    init();
+    seedIndexedPaths(['projects/MyApp/ceo-plans/a.md']);
+    write('projects/MyApp/ceo-plans/a.md', '# updated\n');
+    write('projects/myapp/ceo-plans/b.md', '# other project\n');
+    expect(drain().status).toBe(0);
+    expect(remoteShow('projects/MyApp/ceo-plans/a.md').stdout).toBe('# updated\n');
+    expect(remoteFiles()).not.toContain('projects/myapp/ceo-plans/b.md');
+    const s = statusJson();
+    expect(s.status).toBe('collision');
+    expect(s.case_held).toBe(1);
+    expect(s.case_names).toBe('MyApp,myapp');
+    expect(spoolText()).toContain('projects/myapp/ceo-plans/b.md');
+  });
+
+  test('without a case collision the status carries no case fields and skill start no case line', () => {
+    init();
+    write(CLEAN, '# a plan\n');
+    expect(drain().status).toBe(0);
+    const s = statusJson();
+    expect(s.status).toBe('ok');
+    expect(s.case_held).toBe(0);
+    expect(s.case_names).toBe('');
+    expect(run(['gstack-brain-sync', '--attention']).stdout).toBe('');
+  });
+
+  test('a retry merge introducing casefold aliases stays local and keeps the queue', () => {
+    init();
+    const peer = fs.mkdtempSync(path.join(tmpHome, 'peer-'));
+    expect(git(['clone', '-q', bareRemote, peer]).status).toBe(0);
+    const peerPath = 'projects/P/ceo-plans/remote.md';
+    fs.mkdirSync(path.dirname(path.join(peer, peerPath)), { recursive: true });
+    fs.writeFileSync(path.join(peer, peerPath), '# remote plan\n');
+    expect(git(['add', '-f', '--', peerPath], peer).status).toBe(0);
+    expect(git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'remote plan'], peer).status).toBe(0);
+    expect(git(['push', '-q', 'origin', 'HEAD'], peer).status).toBe(0);
+    expect(git(['config', 'core.ignorecase', 'false']).status).toBe(0);
+    // The retry merge commits with the ambient identity; a CI runner has none.
+    expect(git(['config', 'user.name', 'fixture']).status).toBe(0);
+    expect(git(['config', 'user.email', 'fixture@example.com']).status).toBe(0);
+    write(CLEAN, '# local plan\n');
+    expect(drain().status).toBe(0);
+    expect(statusJson().status).toBe('error');
+    expect(statusJson().case_names).toBe('P,p');
+    expect(spoolText()).toContain(CLEAN);
+    expect(remoteFiles()).toContain(peerPath);
+    expect(remoteFiles()).not.toContain(CLEAN);
+    // A following empty/ordinary retry must not auto-push the retained merge.
+    expect(drain().status).toBe(0);
+    expect(statusJson().status).toBe('error');
+    expect(remoteFiles()).not.toContain(CLEAN);
+  });
+
+  describe('a rejected push merges the remote without wedging (#3704)', () => {
+    const SHARED = 'developer-profile.json';
+    const OTHER = 'projects/p/ceo-plans/other.md';
+    function peerCommit(p: string, body: string) {
+      const peer = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-sync-peer-'));
+      try {
+        expect(git(['clone', '-q', bareRemote, peer]).status).toBe(0);
+        fs.mkdirSync(path.dirname(path.join(peer, p)), { recursive: true });
+        fs.writeFileSync(path.join(peer, p), body);
+        expect(git(['add', '-f', '--', p], peer).status).toBe(0);
+        expect(git(['-c', 'user.name=peer', '-c', 'user.email=peer@example.com', 'commit', '-qm', `peer ${p}`], peer).status).toBe(0);
+        expect(git(['push', '-q', 'origin', 'HEAD'], peer).status).toBe(0);
+      } finally {
+        fs.rmSync(peer, { recursive: true, force: true });
+      }
+    }
+    function setup() {
+      init();
+      write(SHARED, '{"note":"shared v1"}\n');
+      write(OTHER, '# other v1\n');
+      expect(drain().status).toBe(0);
+      expect(statusJson().status).toBe('ok');
+      // The retry merge commits with the ambient identity; a CI runner has none.
+      expect(git(['config', 'user.name', 'fixture']).status).toBe(0);
+      expect(git(['config', 'user.email', 'fixture@example.com']).status).toBe(0);
+    }
+    const unmerged = () => git(['ls-files', '--unmerged']).stdout.trim();
+    const mergeHead = () => fs.existsSync(path.join(tmpHome, '.git', 'MERGE_HEAD'));
+
+    test('a dirty tracked file the remote did not touch rides through the merge', () => {
+      setup();
+      peerCommit(SHARED, '{"note":"shared from the peer"}\n');
+      write(OTHER, '# other, local edit not queued\n', false);
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      expect(statusJson().status).toBe('ok');
+      expect(remoteFiles()).toContain(CLEAN);
+      expect(remoteShow(SHARED).stdout).toBe('{"note":"shared from the peer"}\n');
+      expect(fs.readFileSync(path.join(tmpHome, OTHER), 'utf-8')).toBe('# other, local edit not queued\n');
+      expect(fs.readFileSync(path.join(tmpHome, SHARED), 'utf-8')).toBe('{"note":"shared from the peer"}\n');
+    });
+
+    /** The restore command the status names, run as printed. */
+    function recover(message: string) {
+      const m = /get them back: (git -C \S+ --literal-pathspecs restore --source=([0-9a-f]{40}) -- .+?)\)/.exec(message);
+      expect(m).not.toBeNull();
+      const r = spawnSync('bash', ['-c', m![1]], { encoding: 'utf-8', timeout: 30_000 });
+      expect(r.status).toBe(0);
+      return m![2];
+    }
+
+    test('a dirty tracked file the remote also changed no longer leaves the push failed', () => {
+      setup();
+      peerCommit(SHARED, '{"note":"shared from the peer"}\n');
+      write(SHARED, '{"note":"shared, local edit not queued"}\n', false);
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      const s = statusJson();
+      expect(s.status).toBe('ok');
+      expect(remoteFiles()).toContain(CLEAN);
+      expect(remoteShow(SHARED).stdout).toBe('{"note":"shared from the peer"}\n');
+      // The merged version stays in the working tree: no conflict markers,
+      // nothing staged, and nothing stale for a later sync to publish.
+      expect(fs.readFileSync(path.join(tmpHome, SHARED), 'utf-8')).toBe('{"note":"shared from the peer"}\n');
+      expect(unmerged()).toBe('');
+      expect(staged()).toBe('');
+      expect(s.message).toContain(`local edits to ${SHARED} conflicted`);
+      const sha = /saved in stash ([0-9a-f]{40})/.exec(s.message)?.[1];
+      expect(sha).toBeTruthy();
+      // A second sync run (same file re-queued, plus another) keeps the peer's
+      // edit on the remote and the stashed local edit intact.
+      run(['gstack-brain-enqueue', SHARED]);
+      write(OTHER, '# other v2\n');
+      expect(drain().status).toBe(0);
+      expect(statusJson().status).toBe('ok');
+      expect(remoteShow(SHARED).stdout).toBe('{"note":"shared from the peer"}\n');
+      expect(git(['show', `${sha}:${SHARED}`]).stdout).toBe('{"note":"shared, local edit not queued"}\n');
+      // The printed command brings the local edit back.
+      expect(recover(s.message)).toBe(sha!);
+      expect(fs.readFileSync(path.join(tmpHome, SHARED), 'utf-8')).toBe('{"note":"shared, local edit not queued"}\n');
+    });
+
+    test('a local deletion of a file the remote changed keeps the remote file and stashes the deletion', () => {
+      setup();
+      peerCommit(SHARED, '{"note":"shared from the peer"}\n');
+      fs.rmSync(path.join(tmpHome, SHARED));
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      const s = statusJson();
+      expect(s).toMatchObject({ status: 'ok' });
+      expect(remoteShow(SHARED).stdout).toBe('{"note":"shared from the peer"}\n');
+      expect(fs.readFileSync(path.join(tmpHome, SHARED), 'utf-8')).toBe('{"note":"shared from the peer"}\n');
+      expect(unmerged()).toBe('');
+      expect(s.message).toContain(`local edits to ${SHARED} conflicted`);
+      recover(s.message);
+      expect(fs.existsSync(path.join(tmpHome, SHARED))).toBe(false);
+    });
+
+    test('a local edit of a file the remote deleted keeps the deletion and stashes the edit', () => {
+      setup();
+      const peer = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-sync-peer-'));
+      try {
+        expect(git(['clone', '-q', bareRemote, peer]).status).toBe(0);
+        expect(git(['rm', '-q', '--', SHARED], peer).status).toBe(0);
+        expect(git(['-c', 'user.name=peer', '-c', 'user.email=peer@example.com', 'commit', '-qm', 'peer rm'], peer).status).toBe(0);
+        expect(git(['push', '-q', 'origin', 'HEAD'], peer).status).toBe(0);
+      } finally {
+        fs.rmSync(peer, { recursive: true, force: true });
+      }
+      write(SHARED, '{"note":"shared, local edit not queued"}\n', false);
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      const s = statusJson();
+      expect(s.status).toBe('ok');
+      expect(remoteFiles()).not.toContain(SHARED);
+      expect(fs.existsSync(path.join(tmpHome, SHARED))).toBe(false);
+      expect(unmerged()).toBe('');
+      recover(s.message);
+      expect(fs.readFileSync(path.join(tmpHome, SHARED), 'utf-8')).toBe('{"note":"shared, local edit not queued"}\n');
+    });
+
+    test('a conflicting file whose name looks like a pattern resets only itself', () => {
+      setup();
+      const GLOB = '[d]eveloper-profile.json';
+      peerCommit(GLOB, '# glob v1\n');
+      expect(git(['fetch', '-q', 'origin']).status).toBe(0);
+      expect(git(['merge', '-q', '--ff-only', 'origin/main']).status).toBe(0);
+      peerCommit(GLOB, '# glob from the peer\n');
+      write(GLOB, '# glob, local edit not queued\n', false);
+      write(SHARED, '{"note":"shared, local edit not queued"}\n', false);
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      const s = statusJson();
+      expect(s.status).toBe('ok');
+      expect(fs.readFileSync(path.join(tmpHome, GLOB), 'utf-8')).toBe('# glob from the peer\n');
+      expect(fs.readFileSync(path.join(tmpHome, SHARED), 'utf-8')).toBe('{"note":"shared, local edit not queued"}\n');
+      recover(s.message);
+      expect(fs.readFileSync(path.join(tmpHome, GLOB), 'utf-8')).toBe('# glob, local edit not queued\n');
+      expect(fs.readFileSync(path.join(tmpHome, SHARED), 'utf-8')).toBe('{"note":"shared, local edit not queued"}\n');
+    });
+
+    test('a file that never checks out clean does not strand the other local edits', () => {
+      setup();
+      const CRLF = 'projects/p/ceo-plans/crlf.md';
+      write(CRLF, '# crlf\r\nline\r\n');
+      expect(drain().status).toBe(0);
+      fs.mkdirSync(path.join(tmpHome, '.git', 'info'), { recursive: true });
+      fs.writeFileSync(path.join(tmpHome, '.git', 'info', 'attributes'), '*.md text eol=lf\n');
+      peerCommit(SHARED, '{"note":"shared from the peer"}\n');
+      write(OTHER, '# other, local edit not queued\n', false);
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      expect(statusJson().status).toBe('ok');
+      expect(remoteFiles()).toContain(CLEAN);
+      expect(fs.readFileSync(path.join(tmpHome, OTHER), 'utf-8')).toBe('# other, local edit not queued\n');
+      expect(git(['stash', 'list']).stdout.trim()).toBe('');
+    });
+
+    test('a stash push that saves nothing never pops an older stash entry', () => {
+      setup();
+      write(OTHER, '# other, older stashed work\n', false);
+      expect(git(['stash', 'push', '-q', '-m', 'older work']).status).toBe(0);
+      peerCommit(SHARED, '{"note":"shared from the peer"}\n');
+      write(SHARED, '{"note":"shared, local edit not queued"}\n', false);
+      write(CLEAN, '# a plan\n');
+      const shim = gitShim('case " $* " in *" stash push "*) exit 0;; esac');
+      expect(drain(shim.env).status).toBe(0);
+      expect(statusJson().status).toBe('push_failed');
+      expect(git(['stash', 'list']).stdout).toContain('older work');
+      expect(fs.readFileSync(path.join(tmpHome, OTHER), 'utf-8')).toBe('# other v1\n');
+      expect(fs.readFileSync(path.join(tmpHome, SHARED), 'utf-8')).toBe('{"note":"shared, local edit not queued"}\n');
+    });
+
+    test('a conflicting merge is aborted and git\'s reason reaches the status', () => {
+      setup();
+      peerCommit(SHARED, '{"note":"shared from the peer"}\n');
+      write(SHARED, '{"note":"shared, local commit"}\n');
+      expect(drain().status).toBe(0);
+      const s = statusJson();
+      expect(s.status).toBe('push_failed');
+      expect(s.message).toContain(`Merge conflict in ${SHARED}`);
+      expect(mergeHead()).toBe(false);
+      expect(unmerged()).toBe('');
+      expect(fs.readFileSync(path.join(tmpHome, SHARED), 'utf-8')).toBe('{"note":"shared, local commit"}\n');
+      // The next drain is not blocked by a half-finished merge.
+      write(OTHER, '# other v2\n');
+      expect(drain().status).toBe(0);
+      expect(statusJson().message).not.toContain('unmerged');
+      expect(statusJson().message).toContain(`Merge conflict in ${SHARED}`);
+    });
+
+    // Value: protects=a rejected push still fetches and merges when the remote's path reads like an auth failure (8 tests red at
+    //   once in Free Tests 41847262176 shard 3: the shard's TMPDIR named it); fails_when=the classifier greps git's "To <url>" line
+    //   or a quoted '<url>'; why_new=no test put an auth word in the remote path; seam=none; no_claim=real network auth failures
+    test('a rejected push to a remote whose path reads like an auth failure still merges', () => {
+      const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-sync-oauth-403-permission-'));
+      fs.rmSync(bareRemote, { recursive: true, force: true });
+      bareRemote = path.join(parent, 'author-401-forbidden.git');
+      try {
+        expect(spawnSync('git', ['init', '--bare', '-q', '-b', 'main', bareRemote], { timeout: 30_000 }).status).toBe(0);
+        setup();
+        peerCommit(SHARED, '{"note":"shared from the peer"}\n');
+        write(CLEAN, '# a plan\n');
+        expect(drain().status).toBe(0);
+        expect(statusJson().status).toBe('ok');
+        expect(remoteFiles()).toContain(CLEAN);
+        expect(remoteShow(SHARED).stdout).toBe('{"note":"shared from the peer"}\n');
+      } finally {
+        fs.rmSync(parent, { recursive: true, force: true });
+      }
+    });
+
+    // Value: protects=a real auth refusal still stops before the retry merge, with the keyword after git's quoted URL;
+    //   fails_when=the URL strip also drops the rest of git's line; why_new=the auth branch had no test; seam=git PATH shim;
+    //   no_claim=which wording each forge prints, the shim stands in for the server
+    test('a push refused for auth is still reported as an auth error', () => {
+      setup();
+      write(CLEAN, '# a plan\n');
+      const shim = gitShim(`case " $* " in *" push "*) echo "fatal: unable to access '${bareRemote}/': The requested URL returned error: 403" >&2; exit 128;; esac`);
+      expect(drain(shim.env).status).toBe(0);
+      const s = statusJson();
+      expect(s.status).toBe('push_failed');
+      expect(s.message).toContain('push failed: auth error');
+      expect(shim.calls().some(call => /(^| )fetch( |$)/.test(call))).toBe(false);
+    });
+  });
+
+  test('a git add failure is reported, never swallowed', () => {
+    if (!canRevokeWrites()) return; // chmod is advisory here (win32, root)
+    init();
+    write(CLEAN, '# a plan\n');
+    const unreadable = 'projects/p/ceo-plans/unreadable.md';
+    write(unreadable, '# cannot be read\n');
+    fs.chmodSync(path.join(tmpHome, unreadable), 0o000);
+    try {
+      expect(drain().status).toBe(0);
+      const s = statusJson();
+      expect(s.status).toBe('ok');
+      expect(s.message).toContain('git add failed for 1 path(s)');
+      expect(s.drainable).toBe(1);
+      expect(remoteLog()).toMatch(/sync: 1 file/);
+      expect(remoteFiles()).toContain(CLEAN);
+      expect(spoolText()).toContain(unreadable);
+      drain();
+      const s2 = statusJson();
+      expect(s2.status).toBe('error');
+      expect(s2.message).toContain('git add failed for all 1 path(s)');
+      expect(spoolText()).toContain(unreadable);
+    } finally {
+      fs.chmodSync(path.join(tmpHome, unreadable), 0o600);
+    }
+  });
+
+  test('duplicate records for a privacy-held path collapse to the newest one', () => {
+    init('artifacts-only');
+    write('projects/p/timeline.jsonl', '{"skill":"x","event":"started"}\n', false);
+    seedSpool('{"file":"projects/p/timeline.jsonl","ts":"a"}');
+    seedSpool('{"file":"projects/p/timeline.jsonl","ts":"b"}');
+    const newest = seedSpool('{"file":"projects/p/timeline.jsonl","ts":"c"}');
+    expect(drain().status).toBe(0);
+    expect(spoolFiles()).toEqual([newest]);
+    expect(statusJson().message).toContain('privacy-held retained');
+    expect(statusJson().drainable).toBe(0);
+  });
+
+  _test('--status counts a spool too deep for a shell glob', () => {
+    init();
+    fs.mkdirSync(spoolDir(), { recursive: true });
+    // 12,000 names of ~200 bytes overflow ARG_MAX on Linux (2 MiB) and macOS alike.
+    const N = 12_000;
+    const pad = 'd'.repeat(180);
+    for (let i = 0; i < N; i++) {
+      fs.writeFileSync(path.join(spoolDir(), `1700000000-1-${pad}${String(i).padStart(6, '0')}.json`), '{"file":"x"}\n');
+    }
+    expect(run(['gstack-brain-sync', '--status']).stdout).toContain(`"queue_depth":${N}`);
+  }, 60_000);
+
+  describe('git index lock and the shared drain lock', () => {
+    const indexLock = () => path.join(tmpHome, '.git', 'index.lock');
+    const age = (p: string, ms: number) => { const t = new Date(Date.now() - ms); fs.utimesSync(p, t, t); };
+
+    test('a fresh index lock is left alone: status error, queue kept', () => {
+      init();
+      write(CLEAN, '# a plan\n');
+      fs.writeFileSync(indexLock(), '');
+      expect(drain().status).toBe(0);
+      const s = statusJson();
+      expect(s.status).toBe('error');
+      expect(s.message).toContain('index lock');
+      expect(s.drainable).toBe(1);
+      expect(fs.existsSync(indexLock())).toBe(true);
+      expect(spoolText()).toContain(CLEAN);
+      expect(remoteFiles()).not.toContain(CLEAN);
+    });
+
+    test('an index lock older than 10 minutes is cleared under the drain lock and the queue syncs', () => {
+      init();
+      write(CLEAN, '# a plan\n');
+      fs.writeFileSync(indexLock(), '');
+      age(indexLock(), 11 * 60_000);
+      expect(drain().status).toBe(0);
+      expect(fs.existsSync(indexLock())).toBe(false);
+      expect(statusJson().status).toBe('ok');
+      expect(statusJson().message).toContain('stale git index lock');
+      expect(remoteFiles()).toContain(CLEAN);
+    });
+
+    test('an old index lock while another writer holds the drain lock is left alone', () => {
+      init();
+      write(CLEAN, '# a plan\n');
+      const lockDir = path.join(tmpHome, '.brain-sync.lock.d');
+      fs.mkdirSync(lockDir);
+      fs.writeFileSync(path.join(lockDir, 'pid'), `${process.pid}\n`);
+      fs.writeFileSync(indexLock(), '');
+      age(indexLock(), 60 * 60_000);
+      const statusBefore = fs.existsSync(path.join(tmpHome, '.brain-sync-status.json')) ? statusRaw() : null;
+      expect(drain().status).toBe(0);
+      expect(fs.existsSync(indexLock())).toBe(true);
+      expect(fs.existsSync(path.join(tmpHome, '.brain-sync-status.json')) ? statusRaw() : null).toBe(statusBefore);
+      expect(spoolText()).toContain(CLEAN);
+      expect(fs.readFileSync(path.join(lockDir, 'pid'), 'utf-8').trim()).toBe(String(process.pid));
+    });
+
+    _test('a concurrent writer: init waits for the drain lock, and gives up after the wait', async () => {
+      init();
+      const holder = Bun.spawn(['bash', '-c', `. '${path.join(BIN, 'gstack-brain-lock.sh')}'; gstack_brain_lock_acquire "$1" try || exit 9; echo held; sleep 3; gstack_brain_lock_release`, '_', tmpHome], { stdout: 'pipe' });
+      const reader = holder.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain('held');
+      // A drain skips while the lock is held; init with no wait budget refuses.
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      expect(spoolText()).toContain(CLEAN);
+      const refused = run(['gstack-artifacts-init', '--remote', bareRemote], { env: { GSTACK_BRAIN_LOCK_WAIT: '0' } });
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain('another gstack sync');
+      // With a wait budget, init runs once the holder releases.
+      const waited = Bun.spawn([path.join(BIN, 'gstack-artifacts-init'), '--remote', bareRemote], {
+        env: { ...process.env, HOME: tmpHome, GSTACK_HOME: tmpHome, GSTACK_BRAIN_LOCK_WAIT: '20' }, stdout: 'pipe', stderr: 'pipe',
+      });
+      expect(await waited.exited).toBe(0);
+      expect(await holder.exited).toBe(0);
+      expect(fs.existsSync(path.join(tmpHome, '.brain-sync.lock.d'))).toBe(false);
+      expect(drain().status).toBe(0);
+      expect(remoteFiles()).toContain(CLEAN);
+    }, 60_000);
+  });
+
+  describe('commit failures keep the queue', () => {
+    for (const [name, hook] of [['a rejecting pre-commit hook', 'pre-commit'], ['a commit failure after staging (commit-msg)', 'commit-msg']]) {
+      test(name, () => {
+        init();
+        write(CLEAN, '# a plan\n');
+        const hookPath = path.join(tmpHome, '.git', 'hooks', hook);
+        const original = fs.existsSync(hookPath) ? fs.readFileSync(hookPath) : null;
+        fs.writeFileSync(hookPath, '#!/bin/sh\necho "refusing this commit" >&2\nexit 1\n', { mode: 0o755 });
+        const before = git(['rev-list', '--count', 'HEAD']).stdout.trim();
+        expect(drain().status).toBe(0);
+        const s = statusJson();
+        expect(s.status).toBe('error');
+        expect(s.message).toContain('git commit failed');
+        expect(s.drainable).toBe(1);
+        expect(git(['rev-list', '--count', 'HEAD']).stdout.trim()).toBe(before);
+        expect(staged()).toBe('');
+        expect(spoolText()).toContain(CLEAN);
+        if (original) fs.writeFileSync(hookPath, original); else fs.rmSync(hookPath);
+        drain();
+        expect(statusJson().status).toBe('ok');
+        expect(remoteFiles()).toContain(CLEAN);
+      });
+    }
+  });
+
+  test('a push that keeps failing stays push_failed on the empty-queue runs after it', () => {
+    init();
+    write(CLEAN, '# a plan\n');
+    drain();
+    const hook = path.join(bareRemote, 'hooks', 'pre-receive');
+    fs.writeFileSync(hook, '#!/bin/sh\necho "403 forbidden" >&2\nexit 1\n', { mode: 0o755 });
+    write(CLEAN, '# a plan, revised\n');
+    drain();
+    expect(statusJson().status).toBe('push_failed');
+    // The queue is empty now and the detector retry is throttled: still failed.
+    drain();
+    expect(spoolFiles()).toEqual([]);
+    expect(statusJson().status).toBe('push_failed');
+    expect(statusJson().message).toContain('not pushed yet');
+  });
+
+  // #4418: a drain whose queue held records but committed nothing used to
+  // write idle over a push_failed whose commits were still unpushed.
+  for (const [name, requeue] of [
+    ['a queued file with no new changes', (CLEAN_PATH: string) => run(['gstack-brain-enqueue', CLEAN_PATH])],
+    ['a queued file that is gone from disk', () => run(['gstack-brain-enqueue', 'projects/p/ceo-plans/gone.md'])],
+  ] as const) {
+    test(`a push that keeps failing stays push_failed after a drain of ${name} (#4418)`, () => {
+      init();
+      write(CLEAN, '# a plan\n');
+      drain();
+      const hook = path.join(bareRemote, 'hooks', 'pre-receive');
+      fs.writeFileSync(hook, '#!/bin/sh\necho "403 forbidden" >&2\nexit 1\n', { mode: 0o755 });
+      write(CLEAN, '# a plan, revised\n');
+      drain();
+      expect(statusJson().status).toBe('push_failed');
+      requeue(CLEAN);
+      expect(spoolFiles()).toHaveLength(1);
+      drain();
+      expect(spoolFiles()).toEqual([]);
+      const s = statusJson();
+      expect(s.status).toBe('push_failed');
+      expect(s.message).toContain('1 local commit(s) are not pushed yet');
+      expect(run(['gstack-brain-sync', '--attention']).stdout).toContain('status=push_failed');
+      fs.rmSync(hook);
+      fs.writeFileSync(path.join(tmpHome, '.brain-last-push-attempt'), '0');
+      drain();
+      expect(statusJson().status).not.toBe('push_failed');
+      expect(remoteShow(CLEAN).stdout).toContain('revised');
+    });
+  }
+
+  // #4445: a skill started where the project slug is empty spooled
+  // projects//timeline.jsonl; git staged it as projects/timeline.jsonl, the
+  // index check refused the batch, and every later record waited behind it.
+  test('enqueue refuses a path with an empty, "." or ".." component (#4445)', () => {
+    init();
+    for (const bad of ['projects//timeline.jsonl', '/projects/p/timeline.jsonl', 'projects/p/', 'projects/./p/timeline.jsonl', 'projects/../timeline.jsonl']) {
+      const r = run(['gstack-brain-enqueue', bad]);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain('malformed path');
+    }
+    expect(spoolFiles()).toEqual([]);
+    expect(run(['gstack-brain-enqueue', CLEAN]).status).toBe(0);
+    expect(spoolFiles()).toHaveLength(1);
+  });
+
+  test('a malformed queued path is dropped and reported; the rest of the queue syncs (#4445)', () => {
+    init();
+    fs.writeFileSync(path.join(tmpHome, 'projects/timeline.jsonl'), '{"skill":"codex","event":"started"}\n');
+    seedSpool('{"file":"projects//timeline.jsonl","ts":"2026-11-17T13:06:00Z"}');
+    write(CLEAN, '# a plan\n');
+    const r = drain();
+    expect(r.status).toBe(0);
+    expect(r.stderr).toContain('1 queued record(s) with a malformed path');
+    const s = statusJson();
+    expect(s.status).toBe('ok');
+    expect(s.message).toContain('pushed 1 file(s)');
+    expect(s.message).toContain('dropped 1 queued record(s) with a malformed path');
+    expect(remoteFiles()).toContain(CLEAN);
+    expect(remoteFiles()).not.toContain('projects/timeline.jsonl');
+    expect(staged()).toBe('');
+    expect(spoolFiles()).toEqual([]);
+    const drops = JSON.parse(fs.readFileSync(path.join(tmpHome, '.brain-sync-drops.json'), 'utf-8'));
+    expect(drops.dropped.invalid).toEqual(['projects//timeline.jsonl']);
+  });
+
+  describe('coupled groups (decision log and its active snapshot)', () => {
+    test('a clean update publishes the group in one commit', () => {
+      init();
+      writeDecisions(['a']);
+      drain();
+      writeDecisions(['a', 'bb']);
+      drain();
+      expect(statusJson().status).toBe('ok');
+      const last = spawnSync('git', ['--git-dir=' + bareRemote, 'show', '--name-only', '--format=', 'main'], { encoding: 'utf-8', timeout: 30_000 }).stdout;
+      expect(last).toContain(LOG);
+      expect(last).toContain(SNAP);
+      expect(remoteShow(SNAP).stdout).toContain('"bb"');
+    });
+
+    test('a generation whose snapshot does not match its log waits, then publishes whole', () => {
+      init();
+      writeDecisions(['a']);
+      drain();
+      // The log gained a decision; the snapshot is not rebuilt yet.
+      writeDecisions(['a', 'bb'], ['a']);
+      drain();
+      const s = statusJson();
+      expect(s.status).toBe('idle');
+      expect(s.drainable).toBe(2);
+      expect(s.message).toContain('consistent generation');
+      expect(remoteShow(LOG).stdout).not.toContain('"bb"');
+      expect(spoolText()).toContain(LOG);
+      writeDecisions(['a', 'bb']);
+      drain();
+      expect(statusJson().status).toBe('ok');
+      expect(remoteShow(LOG).stdout).toContain('"bb"');
+      expect(remoteShow(SNAP).stdout).toContain('"bb"');
+    });
+
+    test('a held snapshot holds its log; a second machine restores a consistent generation', async () => {
+      init();
+      writeDecisions(['a']);
+      drain();
+      writeDecisions(['a', 'bb'], ['a', 'bb'], TOKEN);
+      drain();
+      const s = statusJson();
+      expect(s.status).toBe('held');
+      expect(s.held).toHaveLength(1);
+      expect(s.held[0].path).toBe(SNAP);
+      expect(s.held[0].dependents).toEqual([LOG]);
+      expect(s.held_count).toBe(2);
+      expect(s.held[0].fixes[1]).toContain('the files coupled with it');
+      expect(remoteShow(LOG).stdout).not.toContain('"bb"');
+      expect(spoolText()).toContain(LOG);
+
+      const machineB = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-machineB-'));
+      try {
+        expect(run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+        const { decisionPaths, readSnapshot, readEvents, computeActive } = await import('../lib/gstack-decision');
+        const paths = decisionPaths('p', machineB);
+        const fromSnapshot = readSnapshot(paths).map((d) => d.id).sort();
+        const fromLog = computeActive(readEvents(paths)).map((d) => d.id).sort();
+        expect(fromSnapshot).toEqual(['a']);
+        expect(fromLog).toEqual(fromSnapshot);
+      } finally {
+        fs.rmSync(machineB, { recursive: true, force: true });
+      }
+    });
+
+    test('skipping the blocking path stops the whole group; unskipping publishes it whole', () => {
+      init();
+      writeDecisions(['a']);
+      drain();
+      writeDecisions(['a', 'bb'], ['a', 'bb'], TOKEN);
+      drain();
+      expect(statusJson().status).toBe('held');
+      run(['gstack-brain-sync', '--skip-file', SNAP]);
+      drain();
+      expect(statusJson().held_count).toBe(0);
+      expect(spoolFiles()).toEqual([]);
+      expect(remoteShow(LOG).stdout).not.toContain('"bb"');
+      // Another decision while the group is skipped still never publishes the log alone.
+      writeDecisions(['a', 'bb', 'ccc'], ['a', 'bb', 'ccc'], TOKEN);
+      drain();
+      expect(remoteShow(LOG).stdout).not.toContain('"ccc"');
+
+      writeDecisions(['a', 'bb', 'ccc'], ['a', 'bb', 'ccc'], 'clean');
+      run(['gstack-brain-sync', '--unskip-file', SNAP]);
+      drain();
+      expect(statusJson().status).toBe('ok');
+      const last = spawnSync('git', ['--git-dir=' + bareRemote, 'show', '--name-only', '--format=', 'main'], { encoding: 'utf-8', timeout: 30_000 }).stdout;
+      expect(last).toContain(LOG);
+      expect(last).toContain(SNAP);
+      expect(remoteShow(LOG).stdout).toContain('"ccc"');
+      expect(remoteShow(SNAP).stdout).toContain('"ccc"');
+    });
+
+    describe('two machines that each log a decision between pushes (#4174)', () => {
+      const ALOG = 'projects/acme-app/decisions.jsonl';
+      const ASNAP = 'projects/acme-app/decisions.active.json';
+      const PRE_FIX_ATTRIBUTES = [
+        '# gstack-artifacts: merge drivers for cross-machine sync conflicts.',
+        '*.jsonl merge=jsonl-append',
+        'retros/*.md merge=union',
+        'projects/*/designs/**/*.md merge=union',
+        'projects/*/ceo-plans/**/*.md merge=union',
+        'projects/*/*-design-*.md merge=union',
+        'projects/*/*-test-plan-*.md merge=union',
+        '',
+      ].join('\n');
+      let proj = '';
+      let machineA = '';
+      beforeEach(() => {
+        proj = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-sync-proj-'));
+        machineA = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-sync-machineA-'));
+        expect(git(['init', '-q', '-b', 'main'], proj).status).toBe(0);
+        expect(git(['remote', 'add', 'origin', 'https://example.invalid/acme/app.git'], proj).status).toBe(0);
+      });
+      afterEach(() => {
+        fs.rmSync(proj, { recursive: true, force: true });
+        fs.rmSync(machineA, { recursive: true, force: true });
+      });
+      function logDecision(home: string, decision: string): string {
+        const r = spawnSync(path.join(BIN, 'gstack-decision-log'), [JSON.stringify({ decision, rationale: 'r', scope: 'repo', source: 'user' })], {
+          cwd: proj,
+          env: { ...process.env, HOME: tmpHome, GSTACK_HOME: home },
+          encoding: 'utf-8',
+          timeout: 30_000,
+        });
+        expect(r.stderr).toBe('');
+        expect(r.status).toBe(0);
+        return r.stdout.trim();
+      }
+      function setupMachineB(attributes: 'current' | 'pre-fix') {
+        init();
+        expect(git(['config', 'user.name', 'fixture']).status).toBe(0);
+        expect(git(['config', 'user.email', 'fixture@example.com']).status).toBe(0);
+        if (attributes === 'pre-fix') {
+          fs.writeFileSync(path.join(tmpHome, '.gitattributes'), PRE_FIX_ATTRIBUTES);
+          if (git(['diff', '--quiet', '--', '.gitattributes']).status !== 0) {
+            expect(git(['commit', '-qm', 'gitattributes as gstack-artifacts-init wrote it before #4174', '--', '.gitattributes']).status).toBe(0);
+            expect(git(['push', '-q', 'origin', 'HEAD']).status).toBe(0);
+          }
+        }
+        const seed = logDecision(tmpHome, 'seed');
+        expect(drain().status).toBe(0);
+        expect(statusJson().status).toBe('ok');
+        return seed;
+      }
+      function machineAPushesADecision(): string {
+        expect(git(['clone', '-q', bareRemote, machineA]).status).toBe(0);
+        const id = logDecision(machineA, 'decision on machine A');
+        expect(git(['add', '-f', '--', ALOG, ASNAP], machineA).status).toBe(0);
+        expect(git(['-c', 'user.name=peer', '-c', 'user.email=peer@example.com', 'commit', '-qm', 'sync A'], machineA).status).toBe(0);
+        expect(git(['push', '-q', 'origin', 'HEAD'], machineA).status).toBe(0);
+        return id;
+      }
+      async function expectPublishedSnapshotRebuiltFromMergedLog(ids: string[]) {
+        const { computeActive } = await import('../lib/gstack-decision');
+        const log = remoteShow(ALOG).stdout;
+        const events = log.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+        expect(events.map((e) => e.id).sort()).toEqual([...ids].sort());
+        const rebuilt = JSON.stringify(computeActive(events));
+        expect(remoteShow(ASNAP).stdout).toBe(rebuilt);
+        expect(fs.readFileSync(path.join(tmpHome, ASNAP), 'utf-8')).toBe(rebuilt);
+        expect(git(['rev-list', '--left-right', '--count', 'HEAD...origin/main']).stdout.trim()).toBe('0\t0');
+        expect(mergeHead()).toBe(false);
+        expect(unmerged()).toBe('');
+      }
+      const unmerged = () => git(['ls-files', '--unmerged']).stdout.trim();
+      const mergeHead = () => fs.existsSync(path.join(tmpHome, '.git', 'MERGE_HEAD'));
+
+      for (const attributes of ['current', 'pre-fix'] as const) {
+        test(`the retry merge rebuilds the snapshot from the merged log and publishes (${attributes} .gitattributes)`, async () => {
+          const seed = setupMachineB(attributes);
+          const a = machineAPushesADecision();
+          const b = logDecision(tmpHome, 'decision on machine B');
+          expect(drain().status).toBe(0);
+          const s = statusJson();
+          expect(s.message).not.toContain('Merge conflict');
+          expect(s.status).toBe('ok');
+          await expectPublishedSnapshotRebuiltFromMergedLog([seed, a, b]);
+        });
+      }
+
+      test('a machine left holding a conflicting commit by an earlier failed merge recovers on its next drain', async () => {
+        const seed = setupMachineB('pre-fix');
+        const a = machineAPushesADecision();
+        const b = logDecision(tmpHome, 'decision on machine B');
+        const shim = gitShim('case " $* " in *" merge --no-edit "*) exit 1;; esac');
+        expect(drain(shim.env).status).toBe(0);
+        expect(statusJson().status).toBe('push_failed');
+        expect(git(['rev-list', '--left-right', '--count', 'HEAD...origin/main']).stdout.trim()).toBe('1\t1');
+        const c = logDecision(tmpHome, 'another decision on machine B');
+        expect(drain().status).toBe(0);
+        expect(statusJson().status).toBe('ok');
+        await expectPublishedSnapshotRebuiltFromMergedLog([seed, a, b, c]);
+      });
+
+      test('a merge that would bring back a decision the other machine redacted and compacted away still aborts', () => {
+        const seed = setupMachineB('current');
+        const x = machineAPushesADecision();
+        const b = logDecision(tmpHome, 'decision on machine B');
+        expect(drain().status).toBe(0);
+        expect(statusJson().status).toBe('ok');
+        expect(git(['pull', '-q', '--ff-only'], machineA).status).toBe(0);
+        for (const args of [['--redact', x], ['--compact']]) {
+          const r = spawnSync(path.join(BIN, 'gstack-decision-log'), args, {
+            cwd: proj,
+            env: { ...process.env, HOME: tmpHome, GSTACK_HOME: machineA },
+            encoding: 'utf-8',
+            timeout: 30_000,
+          });
+          expect(r.status).toBe(0);
+        }
+        expect(fs.readFileSync(path.join(machineA, ALOG), 'utf-8')).not.toContain(x);
+        expect(git(['add', '-f', '--', ALOG, ASNAP], machineA).status).toBe(0);
+        expect(git(['-c', 'user.name=peer', '-c', 'user.email=peer@example.com', 'commit', '-qm', 'redact and compact on A'], machineA).status).toBe(0);
+        expect(git(['push', '-q', 'origin', 'HEAD'], machineA).status).toBe(0);
+        const c = logDecision(tmpHome, 'another decision on machine B');
+        expect(drain().status).toBe(0);
+        const s = statusJson();
+        expect(s.status).toBe('push_failed');
+        expect(s.message).toContain(`Merge conflict in ${ASNAP}`);
+        expect(mergeHead()).toBe(false);
+        expect(unmerged()).toBe('');
+        expect(remoteShow(ALOG).stdout).not.toContain(x);
+        expect(remoteShow(ASNAP).stdout).not.toContain(x);
+        expect(remoteShow(ALOG).stdout).not.toContain(c);
+        expect([seed, b].every((id) => remoteShow(ALOG).stdout.includes(id))).toBe(true);
+      });
+
+      test('a decision log that stash pop brings back with an expunged decision stays held and never reaches the remote', () => {
+        setupMachineB('current');
+        const x = machineAPushesADecision();
+        logDecision(tmpHome, 'decision on machine B');
+        expect(drain().status).toBe(0);
+        expect(statusJson().status).toBe('ok');
+        expect(git(['pull', '-q', '--ff-only'], machineA).status).toBe(0);
+        for (const args of [['--redact', x], ['--compact']]) {
+          const r = spawnSync(path.join(BIN, 'gstack-decision-log'), args, {
+            cwd: proj,
+            env: { ...process.env, HOME: tmpHome, GSTACK_HOME: machineA },
+            encoding: 'utf-8',
+            timeout: 30_000,
+          });
+          expect(r.status).toBe(0);
+        }
+        expect(git(['add', '-f', '--', ALOG, ASNAP], machineA).status).toBe(0);
+        expect(git(['-c', 'user.name=peer', '-c', 'user.email=peer@example.com', 'commit', '-qm', 'redact and compact on A'], machineA).status).toBe(0);
+        expect(git(['push', '-q', 'origin', 'HEAD'], machineA).status).toBe(0);
+        const compactedSnapshot = remoteShow(ASNAP).stdout;
+        write(CLEAN, '# a plan from machine B\n');
+        const marker = path.join(tmpHome, 'late-decision-logged');
+        const late = JSON.stringify({ decision: 'decision logged during the merge', rationale: 'r', scope: 'repo', source: 'user' });
+        const shim = gitShim(
+          `case " $* " in *" push "*) [ -e '${marker}' ] || { : > '${marker}'; (cd '${proj}' && HOME='${tmpHome}' GSTACK_HOME='${tmpHome}' '${path.join(BIN, 'gstack-decision-log')}' '${late}' >/dev/null); };; esac`,
+        );
+        expect(drain(shim.env).status).toBe(0);
+        expect(fs.existsSync(marker)).toBe(true);
+        expect(fs.readFileSync(path.join(tmpHome, ALOG), 'utf-8')).toContain(x);
+        expect(drain().status).toBe(0);
+        const s = statusJson();
+        expect(s.status).not.toBe('ok');
+        expect(`${s.status} ${s.message ?? ''}`).toMatch(/held|consistent generation/);
+        expect(remoteShow(ALOG).stdout).not.toContain(x);
+        expect(remoteShow(ASNAP).stdout).toBe(compactedSnapshot);
+        expect(remoteShow(CLEAN).stdout).toContain('a plan from machine B');
+      });
+
+      test('a conflict in another file still aborts the merge and leaves the snapshot alone', () => {
+        setupMachineB('current');
+        machineAPushesADecision();
+        expect(git(['clone', '-q', bareRemote, machineA + '-x']).status).toBe(0);
+        try {
+          fs.writeFileSync(path.join(machineA + '-x', 'developer-profile.json'), '{"note":"from the peer"}\n');
+          expect(git(['add', '-f', '--', 'developer-profile.json'], machineA + '-x').status).toBe(0);
+          expect(git(['-c', 'user.name=peer', '-c', 'user.email=peer@example.com', 'commit', '-qm', 'peer profile'], machineA + '-x').status).toBe(0);
+          expect(git(['push', '-q', 'origin', 'HEAD'], machineA + '-x').status).toBe(0);
+        } finally {
+          fs.rmSync(machineA + '-x', { recursive: true, force: true });
+        }
+        logDecision(tmpHome, 'decision on machine B');
+        write('developer-profile.json', '{"note":"local"}\n');
+        const before = fs.readFileSync(path.join(tmpHome, ASNAP), 'utf-8');
+        expect(drain().status).toBe(0);
+        const s = statusJson();
+        expect(s.status).toBe('push_failed');
+        expect(s.message).toContain('Merge conflict in developer-profile.json');
+        expect(mergeHead()).toBe(false);
+        expect(unmerged()).toBe('');
+        expect(fs.readFileSync(path.join(tmpHome, ASNAP), 'utf-8')).toBe(before);
+      });
+    });
+  });
+
+  describe('a synced JSON file that does not parse is never committed (#3763)', () => {
+    const PROFILE = 'developer-profile.json';
+    const MARKED = '{\n  "sessions": [],\n<<<<<<< HEAD\n  "v": "local"\n=======\n  "v": "peer"\n>>>>>>> origin/main\n}\n';
+    const parses = (text: string) => { try { JSON.parse(text); return true; } catch { return false; } };
+
+    test('a queued profile holding conflict markers is held back; the rest syncs; a repaired profile syncs next', () => {
+      init();
+      write(PROFILE, MARKED);
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      expect(remoteFiles()).toContain(CLEAN);
+      expect(remoteFiles()).not.toContain(PROFILE);
+      expect(staged()).toBe('');
+      expect(spoolText()).toContain(PROFILE);
+      const s = statusJson();
+      expect(s.status).toBe('held');
+      expect(s.held.map((h: { path: string; rule: string }) => [h.path, h.rule])).toEqual([[PROFILE, 'invalid-json']]);
+      expect(s.held[0].fixes[0]).toContain(`${PROFILE} is not valid JSON`);
+      expect(s.held[0].fixes).toHaveLength(1);
+      expect(s.message).toContain('not valid JSON');
+      expect(s.message).not.toContain('secret scan');
+
+      write(PROFILE, '{"sessions":[],"v":"repaired"}\n', false);
+      expect(drain().status).toBe(0);
+      expect(statusJson().status).toBe('ok');
+      expect(remoteShow(PROFILE).stdout).toBe('{"sessions":[],"v":"repaired"}\n');
+    });
+
+    test('a marker-free syntax error is held too', () => {
+      init();
+      write(PROFILE, '{"sessions": [],}\n');
+      expect(drain().status).toBe(0);
+      expect(remoteFiles()).not.toContain(PROFILE);
+      expect(statusJson().held.map((h: { rule: string }) => h.rule)).toEqual(['invalid-json']);
+      expect(spoolText()).toContain(PROFILE);
+    });
+
+    test('an unparseable decisions.active.json holds its coupled decisions.jsonl until repaired', () => {
+      init();
+      writeDecisions(['a'], ['a']);
+      expect(drain().status).toBe(0);
+      write(LOG, [decide('a'), decide('bb')].join('\n') + '\n', false);
+      write(SNAP, '[{"id":"a"},\n<<<<<<< HEAD\n{"id":"bb"}\n=======\n{"id":"c"}\n>>>>>>> origin/main\n]\n', false);
+      run(['gstack-brain-enqueue', LOG]);
+      expect(drain().status).toBe(0);
+      const s = statusJson();
+      expect(s.status).toBe('held');
+      expect(s.held.map((h: { path: string; rule: string; dependents: string[] }) => [h.path, h.rule, h.dependents])).toEqual([[SNAP, 'invalid-json', [LOG]]]);
+      expect(remoteShow(LOG).stdout).toBe(decide('a') + '\n');
+      expect(spoolText()).toContain(LOG);
+
+      writeDecisions(['a', 'bb'], ['a', 'bb']);
+      expect(drain().status).toBe(0);
+      expect(statusJson().status).toBe('ok');
+      expect(remoteShow(LOG).stdout).toBe([decide('a'), decide('bb')].join('\n') + '\n');
+    });
+
+    test('two machines editing the profile never put conflict markers on the remote', () => {
+      init();
+      write(PROFILE, '{"sessions":[],"v":"base"}\n');
+      expect(drain().status).toBe(0);
+      // The retry merge commits with the ambient identity; a CI runner has none.
+      expect(git(['config', 'user.name', 'fixture']).status).toBe(0);
+      expect(git(['config', 'user.email', 'fixture@example.com']).status).toBe(0);
+      const peer = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-sync-peer-'));
+      try {
+        expect(git(['clone', '-q', bareRemote, peer]).status).toBe(0);
+        fs.writeFileSync(path.join(peer, PROFILE), '{"sessions":[],"v":"peer"}\n');
+        expect(git(['add', '-f', '--', PROFILE], peer).status).toBe(0);
+        expect(git(['-c', 'user.name=peer', '-c', 'user.email=peer@example.com', 'commit', '-qm', 'peer profile'], peer).status).toBe(0);
+        expect(git(['push', '-q', 'origin', 'HEAD'], peer).status).toBe(0);
+      } finally {
+        fs.rmSync(peer, { recursive: true, force: true });
+      }
+      write(PROFILE, '{"sessions":[],"v":"local"}\n');
+      expect(drain().status).toBe(0);
+      // Every later profile write queues the file again.
+      run(['gstack-brain-enqueue', PROFILE]);
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      expect(parses(remoteShow(PROFILE).stdout)).toBe(true);
+      expect(remoteShow(PROFILE).stdout).not.toContain('<<<<<<<');
+      expect(remoteShow(PROFILE).stdout).toBe('{"sessions":[],"v":"peer"}\n');
+    });
+
+    test('an unfinished merge with a held profile commits nothing until the profile is repaired', () => {
+      init();
+      write(PROFILE, '{"sessions":[],"v":"base"}\n');
+      expect(drain().status).toBe(0);
+      expect(git(['config', 'user.name', 'fixture']).status).toBe(0);
+      expect(git(['config', 'user.email', 'fixture@example.com']).status).toBe(0);
+      const peer = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-sync-peer-'));
+      try {
+        expect(git(['clone', '-q', bareRemote, peer]).status).toBe(0);
+        fs.writeFileSync(path.join(peer, PROFILE), '{"sessions":[],"v":"peer"}\n');
+        expect(git(['add', '-f', '--', PROFILE], peer).status).toBe(0);
+        expect(git(['-c', 'user.name=peer', '-c', 'user.email=peer@example.com', 'commit', '-qm', 'peer profile'], peer).status).toBe(0);
+        expect(git(['push', '-q', 'origin', 'HEAD'], peer).status).toBe(0);
+      } finally {
+        fs.rmSync(peer, { recursive: true, force: true });
+      }
+      fs.writeFileSync(path.join(tmpHome, PROFILE), '{"sessions":[],"v":"local"}\n');
+      expect(git(['commit', '-qam', 'local profile']).status).toBe(0);
+      expect(git(['fetch', '-q', 'origin']).status).toBe(0);
+      const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
+      expect(git(['merge', '--no-edit', `origin/${branch}`]).status).not.toBe(0);
+      run(['gstack-brain-enqueue', PROFILE]);
+      write(CLEAN, '# a plan\n');
+      expect(drain().status).toBe(0);
+      expect(statusJson().status).toBe('blocked');
+      expect(statusJson().message).toContain('unfinished');
+      expect(statusJson().message).not.toContain('--skip-file <path>');
+      expect(remoteShow(PROFILE).stdout).toBe('{"sessions":[],"v":"peer"}\n');
+      expect(remoteFiles()).not.toContain(CLEAN);
+      expect(git(['rev-parse', '-q', '--verify', 'MERGE_HEAD']).status).toBe(0);
+
+      write(PROFILE, '{"sessions":[],"v":"merged"}\n', false);
+      expect(drain().status).toBe(0);
+      expect(statusJson().status).toBe('ok');
+      expect(remoteShow(PROFILE).stdout).toBe('{"sessions":[],"v":"merged"}\n');
+      expect(remoteFiles()).toContain(CLEAN);
+    });
   });
 });
 
@@ -399,7 +2082,7 @@ describe('gstack-brain-sync egress receipt gate', () => {
       // No local commit was created.
       expect(git(['rev-list', '--count', 'HEAD']).stdout.trim()).toBe(commitsBefore);
       // Nothing reached the remote.
-      const remoteLog = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8' });
+      const remoteLog = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8', timeout: 30_000 });
       expect(remoteLog.stdout).not.toMatch(/sync: 1 file/);
       const status = JSON.parse(fs.readFileSync(path.join(tmpHome, '.brain-sync-status.json'), 'utf-8'));
       expect(status.status).toBe('push_failed');
@@ -411,7 +2094,7 @@ describe('gstack-brain-sync egress receipt gate', () => {
     // Next run (ledger writable again) drains the intact queue and pushes.
     const retry = run(['gstack-brain-sync', '--once']);
     expect(retry.status).toBe(0);
-    const log = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8' });
+    const log = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8', timeout: 30_000 });
     expect(log.stdout).toMatch(/sync: 1 file/);
   });
 
@@ -583,7 +2266,7 @@ describe('#2549 queue integrity', () => {
     expect(r.status).toBe(0);
     expect(spoolText()).not.toContain('learnings.jsonl');   // synced, removed
     expect(spoolText()).toContain('timeline.jsonl');        // held, retained
-    const log = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8' });
+    const log = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8', timeout: 30_000 });
     expect(log.stdout).toMatch(/sync: 1 file/);
   });
 
@@ -619,7 +2302,7 @@ describe('#2549 queue integrity', () => {
     fs.rmSync(hook);
     const retry = run(['gstack-brain-sync', '--once']);
     expect(retry.status).toBe(0);
-    const log = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8' });
+    const log = spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8', timeout: 30_000 });
     expect(log.stdout).toMatch(/sync: 1 file/);
     expect(git(['rev-list', '--count', 'origin/main..HEAD']).stdout.trim()).toBe('0');
   });
@@ -751,7 +2434,7 @@ describe('C12 spool queue', () => {
     run(['gstack-config', 'set', 'artifacts_sync_mode', mode]);
   }
   const remoteLog = () =>
-    spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8' }).stdout;
+    spawnSync('git', ['--git-dir=' + bareRemote, 'log', '--oneline'], { encoding: 'utf-8', timeout: 30_000 }).stdout;
 
   test('two rapid enqueues of different paths create two spool files; one drain syncs both', () => {
     initWithMode('full');
@@ -959,5 +2642,765 @@ describe('C12 spool queue', () => {
     expect(fs.readFileSync(path.join(tmpHome, '.brain-queue.jsonl'), 'utf-8')).toBe('');
     const again = run(['gstack-brain-sync', '--drop-queue', '--yes']);
     expect(again.stdout).toContain('queue already empty');
+  });
+});
+
+describe('portable .repo-identity cross-machine sync and restore hardening', () => {
+  let machineA = '';
+  let machineB = '';
+
+  beforeEach(() => {
+    machineA = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-id-machineA-'));
+    machineB = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-id-machineB-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(machineA, { recursive: true, force: true });
+    fs.rmSync(machineB, { recursive: true, force: true });
+  });
+
+  function initPair(opts: { preUpgradeAllowlist?: boolean; preFixAttributes?: boolean } = {}) {
+    expect(run(['gstack-artifacts-init', '--remote', bareRemote], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-config', 'set', 'artifacts_sync_mode', 'full'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    if (opts.preUpgradeAllowlist) {
+      const allowPath = path.join(machineA, '.brain-allowlist');
+      const filtered = fs.readFileSync(allowPath, 'utf-8')
+        .split('\n')
+        .filter((l) => l.trim() !== 'projects/*/.repo-identity')
+        .join('\n');
+      fs.writeFileSync(allowPath, filtered);
+      expect(git(['add', '-f', '.brain-allowlist'], machineA).status).toBe(0);
+    }
+    if (opts.preFixAttributes) {
+      const attrPath = path.join(machineA, '.gitattributes');
+      fs.writeFileSync(attrPath, '*.jsonl merge=jsonl-append\n');
+      expect(git(['add', '-f', '.gitattributes'], machineA).status).toBe(0);
+    }
+    if (opts.preUpgradeAllowlist || opts.preFixAttributes) {
+      expect(git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'commit', '-q', '-m', 'seed pre-upgrade config'], machineA).status).toBe(0);
+      expect(git(['push', '-q', 'origin', 'HEAD'], machineA).status).toBe(0);
+    }
+    expect(run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(run(['gstack-config', 'set', 'artifacts_sync_mode', 'full'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    // The retry merge commits with the ambient identity; a CI runner has none.
+    expect(git(['config', 'user.name', 'fixture'], machineA).status).toBe(0);
+    expect(git(['config', 'user.email', 'fixture@example.com'], machineA).status).toBe(0);
+    expect(git(['config', 'user.name', 'fixture'], machineB).status).toBe(0);
+    expect(git(['config', 'user.email', 'fixture@example.com'], machineB).status).toBe(0);
+  }
+
+  test('tracked .repo-identity conflicts fail closed to prevent cross-repo merge while matching owners merge cleanly', () => {
+    initPair({ preFixAttributes: true });
+    const idRel = 'projects/acme-app/.repo-identity';
+    const learnRel = 'projects/acme-app/learnings.jsonl';
+
+    // Both machines independently commit DIFFERENT .repo-identity owners + learnings for the same bucket name.
+    fs.mkdirSync(path.join(machineA, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, idRel), 'remote:example.invalid/origin-org/acme-app\n');
+    fs.writeFileSync(path.join(machineA, learnRel), '{"skill":"a","ts":"2026-04-22T10:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', learnRel], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    fs.mkdirSync(path.join(machineB, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, idRel), 'remote:example.invalid/other-org/acme-app\n');
+    fs.writeFileSync(path.join(machineB, learnRel), '{"skill":"b","ts":"2026-04-22T10:05:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', learnRel], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+
+    // Must fail closed without merging Machine A's and Machine B's learnings or overwriting .repo-identity.
+    const status1 = JSON.parse(fs.readFileSync(path.join(machineB, '.brain-sync-status.json'), 'utf-8'));
+    expect(status1.status).toBe('push_failed');
+    expect(status1.message).toContain('projects/acme-app/');
+    expect(status1.message).toContain('.repo-identity');
+    expect(fs.readFileSync(path.join(machineB, idRel), 'utf-8').trim()).toBe('remote:example.invalid/other-org/acme-app');
+    const localLearn = fs.readFileSync(path.join(machineB, learnRel), 'utf-8');
+    expect(localLearn).toContain('"skill":"b"');
+    expect(localLearn).not.toContain('"skill":"a"');
+    const remoteLearn = spawnSync('git', ['--git-dir=' + bareRemote, 'show', 'main:' + learnRel], {
+      encoding: 'utf-8',
+      timeout: 15_000,
+    }).stdout;
+    expect(remoteLearn).toContain('"skill":"a"');
+    expect(remoteLearn).not.toContain('"skill":"b"');
+
+    // Same-owner concurrent edits in a fresh pair merge cleanly.
+    const sameRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-same-owner-'));
+    try {
+      const bare2 = path.join(sameRoot, 'bare.git');
+      const mA2 = path.join(sameRoot, 'a');
+      const mB2 = path.join(sameRoot, 'b');
+      expect(spawnSync('git', ['init', '--bare', '-b', 'main', bare2], { encoding: 'utf-8', timeout: 15_000 }).status).toBe(0);
+      fs.mkdirSync(mA2, { recursive: true });
+      fs.mkdirSync(mB2, { recursive: true });
+      expect(run(['gstack-artifacts-init', '--remote', bare2], { env: { GSTACK_HOME: mA2 } }).status).toBe(0);
+      expect(run(['gstack-config', 'set', 'artifacts_sync_mode', 'full'], { env: { GSTACK_HOME: mA2 } }).status).toBe(0);
+      expect(run(['gstack-brain-restore', bare2], { env: { GSTACK_HOME: mB2 } }).status).toBe(0);
+      expect(run(['gstack-config', 'set', 'artifacts_sync_mode', 'full'], { env: { GSTACK_HOME: mB2 } }).status).toBe(0);
+      for (const m of [mA2, mB2]) {
+        expect(git(['config', 'user.name', 'fixture'], m).status).toBe(0);
+        expect(git(['config', 'user.email', 'fixture@example.com'], m).status).toBe(0);
+      }
+      fs.mkdirSync(path.join(mA2, 'projects/shared-app'), { recursive: true });
+      fs.writeFileSync(path.join(mA2, 'projects/shared-app/.repo-identity'), 'remote:example.invalid/acme/shared-app\n');
+      fs.writeFileSync(path.join(mA2, 'projects/shared-app/learnings.jsonl'), '{"skill":"a","ts":"2026-04-22T10:00:00Z"}\n');
+      expect(run(['gstack-brain-enqueue', 'projects/shared-app/learnings.jsonl'], { env: { GSTACK_HOME: mA2 } }).status).toBe(0);
+      expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: mA2 } }).status).toBe(0);
+
+      fs.mkdirSync(path.join(mB2, 'projects/shared-app'), { recursive: true });
+      fs.writeFileSync(path.join(mB2, 'projects/shared-app/.repo-identity'), 'remote:example.invalid/acme/shared-app\n');
+      fs.writeFileSync(path.join(mB2, 'projects/shared-app/learnings.jsonl'), '{"skill":"b","ts":"2026-04-22T10:05:00Z"}\n');
+      expect(run(['gstack-brain-enqueue', 'projects/shared-app/learnings.jsonl'], { env: { GSTACK_HOME: mB2 } }).status).toBe(0);
+      expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: mB2 } }).status).toBe(0);
+
+      const stOk = JSON.parse(fs.readFileSync(path.join(mB2, '.brain-sync-status.json'), 'utf-8'));
+      expect(stOk.status).toBe('ok');
+      const merged = fs.readFileSync(path.join(mB2, 'projects/shared-app/learnings.jsonl'), 'utf-8');
+      expect(merged).toContain('"skill":"a"');
+      expect(merged).toContain('"skill":"b"');
+    } finally {
+      fs.rmSync(sameRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('untracked local .repo-identity refuses non-empty foreign buckets and adopts empty buckets in --pull and 3-way merge', () => {
+    initPair();
+    const idRel = 'projects/acme-app/.repo-identity';
+    const learnRel = 'projects/acme-app/learnings.jsonl';
+    const notesRel = 'projects/acme-app/notes.md';
+
+    // Machine A publishes portable .repo-identity + learnings.
+    fs.mkdirSync(path.join(machineA, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, idRel), 'remote:example.invalid/acme/app\n');
+    fs.writeFileSync(path.join(machineA, learnRel), '{"skill":"a","ts":"2026-04-22T10:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', learnRel], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Case 1: Machine B has a DIFFERENT untracked .repo-identity AND a disjoint local file -> --pull refuses
+    // without importing origin's learnings or overwriting the local .repo-identity.
+    fs.mkdirSync(path.join(machineB, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, idRel), 'git:local-only-hash-1111\n');
+    fs.writeFileSync(path.join(machineB, notesRel), 'local-only-notes\n');
+    const failedPull = run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } });
+    expect(failedPull.status).not.toBe(0);
+    expect(fs.readFileSync(path.join(machineB, idRel), 'utf-8').trim()).toBe('git:local-only-hash-1111');
+    expect(fs.existsSync(path.join(machineB, learnRel))).toBe(false);
+
+    // Case 2: Remove the local user file; now bucket is empty except .repo-identity -> --pull adopts origin cleanly.
+    fs.unlinkSync(path.join(machineB, notesRel));
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(fs.readFileSync(path.join(machineB, idRel), 'utf-8').trim()).toBe('remote:example.invalid/acme/app');
+
+    // Case 3: Diverged 3-way merge where Machine B has an untracked foreign .repo-identity + local file in beta-app -> fails closed.
+    const id2 = 'projects/beta-app/.repo-identity';
+    const learn2 = 'projects/beta-app/learnings.jsonl';
+    const notes2 = 'projects/beta-app/notes.md';
+    fs.mkdirSync(path.join(machineA, 'projects/beta-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, id2), 'remote:example.invalid/beta/app\n');
+    fs.writeFileSync(path.join(machineA, learn2), '{"skill":"a2","ts":"2026-04-22T11:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', learn2], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    fs.mkdirSync(path.join(machineB, 'projects/beta-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, id2), 'git:local-beta-hash-2222\n');
+    fs.writeFileSync(path.join(machineB, notes2), 'beta-local-notes\n');
+    fs.mkdirSync(path.join(machineB, 'projects/gamma'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/gamma/learnings.jsonl'), '{"skill":"g","ts":"2026-04-22T11:05:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/gamma/learnings.jsonl'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    const stFail = JSON.parse(fs.readFileSync(path.join(machineB, '.brain-sync-status.json'), 'utf-8'));
+    expect(stFail.status).toBe('push_failed');
+    expect(stFail.message).toContain('projects/beta-app/');
+    expect(fs.readFileSync(path.join(machineB, id2), 'utf-8').trim()).toBe('git:local-beta-hash-2222');
+    expect(fs.existsSync(path.join(machineB, learn2))).toBe(false);
+
+    // Case 4: Removing beta-app's local file leaves an empty bucket -> next sync adopts origin cleanly and pushes gamma.
+    fs.unlinkSync(path.join(machineB, notes2));
+    fs.appendFileSync(path.join(machineB, 'projects/gamma/learnings.jsonl'), '{"skill":"g2","ts":"2026-04-22T11:06:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/gamma/learnings.jsonl'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    const st = JSON.parse(fs.readFileSync(path.join(machineB, '.brain-sync-status.json'), 'utf-8'));
+    expect(st.status).toBe('ok');
+    expect(fs.readFileSync(path.join(machineB, id2), 'utf-8').trim()).toBe('remote:example.invalid/beta/app');
+  });
+
+  test('pre-upgrade .brain-allowlist syncs companion portable remote: .repo-identity while honoring skip-list and rejecting local identities', () => {
+    initPair({ preUpgradeAllowlist: true });
+    expect(fs.readFileSync(path.join(machineA, '.brain-allowlist'), 'utf-8')).not.toContain('projects/*/.repo-identity');
+
+    // Portable remote: marker syncs as companion without needing allowlist edit.
+    fs.mkdirSync(path.join(machineA, 'projects/portable-proj'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/portable-proj/.repo-identity'), 'remote:example.invalid/org/portable\n');
+    fs.writeFileSync(path.join(machineA, 'projects/portable-proj/learnings.jsonl'), '{"skill":"p","ts":"2026-04-22T12:00:00Z"}\n');
+
+    // Local git: marker must never sync.
+    fs.mkdirSync(path.join(machineA, 'projects/local-proj'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/local-proj/.repo-identity'), 'git:deadbeef1234\n');
+    fs.writeFileSync(path.join(machineA, 'projects/local-proj/learnings.jsonl'), '{"skill":"l","ts":"2026-04-22T12:01:00Z"}\n');
+
+    // Explicitly skipped portable marker must not sync.
+    fs.mkdirSync(path.join(machineA, 'projects/skipped-proj'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/skipped-proj/.repo-identity'), 'remote:example.invalid/org/skipped\n');
+    fs.writeFileSync(path.join(machineA, 'projects/skipped-proj/learnings.jsonl'), '{"skill":"s","ts":"2026-04-22T12:02:00Z"}\n');
+    expect(run(['gstack-brain-sync', '--skip-file', 'projects/skipped-proj/.repo-identity'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    expect(run(['gstack-brain-enqueue', 'projects/portable-proj/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-enqueue', 'projects/local-proj/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-enqueue', 'projects/skipped-proj/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    const files = spawnSync('git', ['--git-dir=' + bareRemote, 'ls-tree', '-r', '--name-only', 'main'], { encoding: 'utf-8', timeout: 30_000 }).stdout;
+    expect(files).toContain('projects/portable-proj/.repo-identity');
+    expect(files).not.toContain('projects/local-proj/.repo-identity');
+    expect(files).not.toContain('projects/skipped-proj/.repo-identity');
+  });
+
+  test('gstack-brain-restore refuses merging a markerless backup into a foreign-owned local bucket on disjoint filenames', () => {
+    // Machine A creates a markerless backup containing ONLY projects/acme-app/decisions.jsonl.
+    expect(run(['gstack-artifacts-init', '--remote', bareRemote], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-config', 'set', 'artifacts_sync_mode', 'full'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    fs.mkdirSync(path.join(machineA, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/acme-app/decisions.jsonl'), '{"id":"d1","decision":"from-A"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/acme-app/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Machine B already has a local non-git bucket owned by a different repo with disjoint files.
+    fs.mkdirSync(path.join(machineB, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/acme-app/.repo-identity'), 'remote:example.invalid/beta/acme-app\n');
+    fs.writeFileSync(path.join(machineB, 'projects/acme-app/learnings.jsonl'), '{"skill":"beta"}\n');
+
+    const refused = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('projects/acme-app/');
+    expect(fs.existsSync(path.join(machineB, 'projects/acme-app/decisions.jsonl'))).toBe(false);
+  });
+
+  test('gstack-brain-restore refuses relabeling unowned local bucket files and allows matching-identity disjoint merge', () => {
+    // Machine A publishes a bucket WITH portable .repo-identity + decisions.jsonl.
+    expect(run(['gstack-artifacts-init', '--remote', bareRemote], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-config', 'set', 'artifacts_sync_mode', 'full'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    fs.mkdirSync(path.join(machineA, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/acme-app/.repo-identity'), 'remote:example.invalid/alpha/acme-app\n');
+    fs.writeFileSync(path.join(machineA, 'projects/acme-app/decisions.jsonl'), '{"id":"d1","decision":"from-A"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/acme-app/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Subcase 1: Machine B has unowned local files (no .repo-identity) -> restore refuses relabeling them.
+    fs.mkdirSync(path.join(machineB, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/acme-app/learnings.jsonl'), '{"skill":"unowned"}\n');
+    const refused = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('projects/acme-app/');
+    expect(fs.existsSync(path.join(machineB, 'projects/acme-app/decisions.jsonl'))).toBe(false);
+
+    // Subcase 2: Same owner (.repo-identity matches) -> restore merges disjoint files safely.
+    fs.writeFileSync(path.join(machineB, 'projects/acme-app/.repo-identity'), 'remote:example.invalid/alpha/acme-app\n');
+    const ok = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(ok.status).toBe(0);
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-app/decisions.jsonl'), 'utf-8')).toContain('from-A');
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-app/learnings.jsonl'), 'utf-8')).toContain('unowned');
+  });
+
+  test('non-UTF-8 .repo-identity fails closed in gstack-brain-restore and gstack-brain-sync without crashing', () => {
+    // Machine A publishes a valid bucket + portable .repo-identity.
+    expect(run(['gstack-artifacts-init', '--remote', bareRemote], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-config', 'set', 'artifacts_sync_mode', 'full'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    fs.mkdirSync(path.join(machineA, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/acme-app/.repo-identity'), 'remote:example.invalid/alpha/acme-app\n');
+    fs.writeFileSync(path.join(machineA, 'projects/acme-app/decisions.jsonl'), '{"id":"d1","decision":"from-A"}\n');
+    // Also verify Machine A's sync ignores a corrupted non-UTF-8 .repo-identity in another bucket without crashing.
+    fs.mkdirSync(path.join(machineA, 'projects/corrupt-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/corrupt-app/.repo-identity'), Buffer.from([0xff, 0xfe, 0x00, 0x0a]));
+    fs.writeFileSync(path.join(machineA, 'projects/corrupt-app/learnings.jsonl'), '{"skill":"c","ts":"2026-04-22T12:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/acme-app/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-enqueue', 'projects/corrupt-app/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    const remoteFiles = spawnSync('git', ['--git-dir=' + bareRemote, 'ls-tree', '-r', '--name-only', 'main'], {
+      encoding: 'utf-8',
+      timeout: 15_000,
+    }).stdout;
+    expect(remoteFiles).toContain('projects/acme-app/.repo-identity');
+    expect(remoteFiles).not.toContain('projects/corrupt-app/.repo-identity');
+
+    // Machine B has invalid UTF-8 bytes in projects/acme-app/.repo-identity + disjoint local file:
+    // gstack-brain-restore MUST fail closed (never swallow UnicodeDecodeError and overwrite).
+    fs.mkdirSync(path.join(machineB, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/acme-app/.repo-identity'), Buffer.from([0xff, 0xfe, 0x00, 0x0a]));
+    fs.writeFileSync(path.join(machineB, 'projects/acme-app/notes.md'), 'keep-me\n');
+    const refused = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('projects/acme-app/');
+    expect(fs.existsSync(path.join(machineB, 'projects/acme-app/decisions.jsonl'))).toBe(false);
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-app/notes.md'), 'utf-8')).toBe('keep-me\n');
+  });
+
+  test('gstack-brain-sync --pull refuses relabeling an unowned non-empty local legacy bucket on disjoint filenames', () => {
+    initPair();
+    fs.mkdirSync(path.join(machineA, 'projects/legacy-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/legacy-app/.repo-identity'), 'remote:example.invalid/alpha/legacy-app\n');
+    fs.writeFileSync(path.join(machineA, 'projects/legacy-app/decisions.jsonl'), '{"id":"d1","decision":"from-A"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/legacy-app/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Machine B has an unowned (no .repo-identity) local file with a disjoint name.
+    fs.mkdirSync(path.join(machineB, 'projects/legacy-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/legacy-app/learnings.jsonl'), '{"skill":"local-unowned"}\n');
+    const refusedPull = run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } });
+    expect(refusedPull.status).not.toBe(0);
+    expect(fs.existsSync(path.join(machineB, 'projects/legacy-app/.repo-identity'))).toBe(false);
+    expect(fs.existsSync(path.join(machineB, 'projects/legacy-app/decisions.jsonl'))).toBe(false);
+  });
+  function slugIn(cwd: string, home: string): string {
+    const { GSTACK_PROJECT_SLUG: _drop, GSTACK_STATE_ROOT: _drop2, ...ambient } = process.env;
+    const res = spawnSync('bash', [path.join(BIN, 'gstack-slug')], {
+      cwd,
+      env: { ...ambient, HOME: tmpHome, GSTACK_HOME: home },
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+    expect(res.status).toBe(0);
+    return (res.stdout || '').match(/^SLUG=(.+)$/m)?.[1]?.trim() ?? '';
+  }
+
+  test('gstack-brain-restore adopts a backup into a bucket where gstack-slug has written only .repo-identity', () => {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-id-work-'));
+    try {
+      // Markerless backup (the shape every older gstack wrote).
+      expect(run(['gstack-artifacts-init', '--remote', bareRemote], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+      expect(run(['gstack-config', 'set', 'artifacts_sync_mode', 'full'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+      fs.mkdirSync(path.join(machineA, 'projects/acme-app'), { recursive: true });
+      fs.writeFileSync(path.join(machineA, 'projects/acme-app/decisions.jsonl'), '{"id":"d1","decision":"from-A"}\n');
+      expect(run(['gstack-brain-enqueue', 'projects/acme-app/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+      expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+      // Fresh machine B: the first slug resolution in the project creates the
+      // bucket with a .repo-identity and nothing else.
+      const proj = path.join(work, 'acme-app');
+      fs.mkdirSync(proj, { recursive: true });
+      expect(slugIn(proj, machineB)).toBe('acme-app');
+      expect(fs.readdirSync(path.join(machineB, 'projects/acme-app'))).toEqual(['.repo-identity']);
+      const localOwner = fs.readFileSync(path.join(machineB, 'projects/acme-app/.repo-identity'), 'utf-8');
+
+      const ok = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+      expect(ok.status).toBe(0);
+      expect(fs.readFileSync(path.join(machineB, 'projects/acme-app/decisions.jsonl'), 'utf-8')).toContain('from-A');
+      expect(fs.readFileSync(path.join(machineB, 'projects/acme-app/.repo-identity'), 'utf-8')).toBe(localOwner);
+
+      // Same shape against a backup that carries its own portable marker:
+      // the metadata-only bucket adopts the backup's files and marker.
+      const bare2 = path.join(work, 'bare2.git');
+      const mA2 = path.join(work, 'a2');
+      const mB2 = path.join(work, 'b2');
+      expect(spawnSync('git', ['init', '--bare', '-b', 'main', bare2], { encoding: 'utf-8', timeout: 15_000 }).status).toBe(0);
+      fs.mkdirSync(mA2, { recursive: true });
+      fs.mkdirSync(mB2, { recursive: true });
+      expect(run(['gstack-artifacts-init', '--remote', bare2], { env: { GSTACK_HOME: mA2 } }).status).toBe(0);
+      expect(run(['gstack-config', 'set', 'artifacts_sync_mode', 'full'], { env: { GSTACK_HOME: mA2 } }).status).toBe(0);
+      fs.mkdirSync(path.join(mA2, 'projects/acme-app'), { recursive: true });
+      fs.writeFileSync(path.join(mA2, 'projects/acme-app/.repo-identity'), 'remote:example.invalid/alpha/acme-app\n');
+      fs.writeFileSync(path.join(mA2, 'projects/acme-app/decisions.jsonl'), '{"id":"d2","decision":"from-A2"}\n');
+      expect(run(['gstack-brain-enqueue', 'projects/acme-app/decisions.jsonl'], { env: { GSTACK_HOME: mA2 } }).status).toBe(0);
+      expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: mA2 } }).status).toBe(0);
+      expect(slugIn(proj, mB2)).toBe('acme-app');
+      expect(fs.readdirSync(path.join(mB2, 'projects/acme-app'))).toEqual(['.repo-identity']);
+      const ok2 = run(['gstack-brain-restore', bare2], { env: { GSTACK_HOME: mB2 } });
+      expect(ok2.status).toBe(0);
+      expect(fs.readFileSync(path.join(mB2, 'projects/acme-app/decisions.jsonl'), 'utf-8')).toContain('from-A2');
+      expect(fs.readFileSync(path.join(mB2, 'projects/acme-app/.repo-identity'), 'utf-8').trim()).toBe('remote:example.invalid/alpha/acme-app');
+
+      // A symlinked .repo-identity is never written through, even in an otherwise empty bucket.
+      const mB3 = path.join(work, 'b3');
+      fs.mkdirSync(path.join(mB3, 'projects/acme-app'), { recursive: true });
+      const outside = path.join(work, 'outside-marker');
+      fs.writeFileSync(outside, 'remote:example.invalid/beta/acme-app\n');
+      fs.symlinkSync(outside, path.join(mB3, 'projects/acme-app/.repo-identity'));
+      const refused = run(['gstack-brain-restore', bare2], { env: { GSTACK_HOME: mB3 } });
+      expect(refused.status).not.toBe(0);
+      expect(refused.stderr).toContain('projects/acme-app/');
+      expect(fs.readFileSync(outside, 'utf-8')).toBe('remote:example.invalid/beta/acme-app\n');
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test('a project whose slug is "z" cannot hide the ownership check from gstack-brain-sync --pull', () => {
+    initPair();
+    for (const slug of ['z', 'legacy-app']) {
+      fs.mkdirSync(path.join(machineA, `projects/${slug}`), { recursive: true });
+      fs.writeFileSync(path.join(machineA, `projects/${slug}/.repo-identity`), `remote:example.invalid/alpha/${slug}\n`);
+      fs.writeFileSync(path.join(machineA, `projects/${slug}/decisions.jsonl`), `{"id":"d1","decision":"from-A-${slug}"}\n`);
+      expect(run(['gstack-brain-enqueue', `projects/${slug}/decisions.jsonl`], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    }
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    const remoteFiles = spawnSync('git', ['--git-dir=' + bareRemote, 'ls-tree', '-r', '--name-only', 'main'], {
+      encoding: 'utf-8',
+      timeout: 15_000,
+    }).stdout;
+    expect(remoteFiles).toContain('projects/z/.repo-identity');
+    expect(remoteFiles).toContain('projects/legacy-app/.repo-identity');
+
+    // Machine B holds unowned local files in legacy-app under a disjoint name:
+    // the pull must still refuse to relabel them, with project "z" in the same sync.
+    fs.mkdirSync(path.join(machineB, 'projects/legacy-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/legacy-app/learnings.jsonl'), '{"skill":"local-unowned"}\n');
+    const refusedPull = run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } });
+    expect(refusedPull.status).not.toBe(0);
+    expect(fs.existsSync(path.join(machineB, 'projects/legacy-app/.repo-identity'))).toBe(false);
+    expect(fs.existsSync(path.join(machineB, 'projects/legacy-app/decisions.jsonl'))).toBe(false);
+    expect(fs.existsSync(path.join(machineB, 'projects/z/decisions.jsonl'))).toBe(false);
+
+    // With the unowned file gone, the same pull lands both projects.
+    fs.unlinkSync(path.join(machineB, 'projects/legacy-app/learnings.jsonl'));
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(fs.readFileSync(path.join(machineB, 'projects/z/.repo-identity'), 'utf-8').trim()).toBe('remote:example.invalid/alpha/z');
+    expect(fs.readFileSync(path.join(machineB, 'projects/legacy-app/decisions.jsonl'), 'utf-8')).toContain('from-A-legacy-app');
+  });
+
+  test('a repeat gstack-brain-restore runs the ownership check before copying anything', () => {
+    initPair();
+    // Shared history: a markerless bucket both machines already track.
+    fs.mkdirSync(path.join(machineA, 'projects/shared-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/shared-app/learnings.jsonl'), '{"skill":"a","ts":"2026-04-22T10:00:00Z"}\n');
+    fs.mkdirSync(path.join(machineA, 'projects/legacy-shared'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/legacy-shared/learnings.jsonl'), '{"skill":"l","ts":"2026-04-22T10:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/shared-app/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-enqueue', 'projects/legacy-shared/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(fs.existsSync(path.join(machineB, 'projects/shared-app/learnings.jsonl'))).toBe(true);
+    expect(fs.existsSync(path.join(machineB, 'projects/legacy-shared/learnings.jsonl'))).toBe(true);
+
+    // Machine A upgrades shared-app with a portable marker and publishes a second, owned bucket.
+    fs.writeFileSync(path.join(machineA, 'projects/shared-app/.repo-identity'), 'remote:example.invalid/acme/shared-app\n');
+    fs.appendFileSync(path.join(machineA, 'projects/shared-app/learnings.jsonl'), '{"skill":"a2","ts":"2026-04-22T10:01:00Z"}\n');
+    fs.mkdirSync(path.join(machineA, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/acme-app/.repo-identity'), 'remote:example.invalid/alpha/acme-app\n');
+    fs.writeFileSync(path.join(machineA, 'projects/acme-app/decisions.jsonl'), '{"id":"d1","decision":"from-A"}\n');
+    // ...and a bucket with no marker that is new to the shared history.
+    fs.mkdirSync(path.join(machineA, 'projects/fresh-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/fresh-app/decisions.jsonl'), '{"id":"d2","decision":"from-A-fresh"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/shared-app/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-enqueue', 'projects/acme-app/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-enqueue', 'projects/fresh-app/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Machine B (already restored once) owns acme-app for a different repository.
+    fs.mkdirSync(path.join(machineB, 'projects/acme-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/acme-app/.repo-identity'), 'remote:example.invalid/beta/acme-app\n');
+    fs.writeFileSync(path.join(machineB, 'projects/acme-app/learnings.jsonl'), '{"skill":"beta"}\n');
+    const refused = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('projects/acme-app/');
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-app/.repo-identity'), 'utf-8').trim()).toBe('remote:example.invalid/beta/acme-app');
+    expect(fs.existsSync(path.join(machineB, 'projects/acme-app/decisions.jsonl'))).toBe(false);
+    expect(fs.existsSync(path.join(machineB, 'projects/shared-app/.repo-identity'))).toBe(false);
+
+    // Unowned untracked local files under an incoming owned bucket refuse too.
+    fs.unlinkSync(path.join(machineB, 'projects/acme-app/.repo-identity'));
+    const refusedUnowned = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refusedUnowned.status).not.toBe(0);
+    expect(refusedUnowned.stderr).toContain('projects/acme-app/');
+    expect(fs.existsSync(path.join(machineB, 'projects/acme-app/decisions.jsonl'))).toBe(false);
+
+    // A non-UTF-8 local marker beside local files refuses as well.
+    fs.writeFileSync(path.join(machineB, 'projects/acme-app/.repo-identity'), Buffer.from([0xff, 0xfe, 0x00, 0x0a]));
+    const refusedBytes = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refusedBytes.status).not.toBe(0);
+    expect(fs.existsSync(path.join(machineB, 'projects/acme-app/decisions.jsonl'))).toBe(false);
+
+    // A markerless backup bucket that is new to the shared history never lands in a
+    // locally owned bucket with files, while one both machines already track is left alone.
+    fs.rmSync(path.join(machineB, 'projects/acme-app'), { recursive: true, force: true });
+    fs.writeFileSync(path.join(machineB, 'projects/legacy-shared/.repo-identity'), 'git:/machine-b/legacy-shared/.git\n');
+    fs.writeFileSync(path.join(machineB, 'projects/legacy-shared/notes.md'), 'machine-b-notes\n');
+    fs.mkdirSync(path.join(machineB, 'projects/fresh-app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/fresh-app/.repo-identity'), 'remote:example.invalid/beta/fresh-app\n');
+    fs.writeFileSync(path.join(machineB, 'projects/fresh-app/notes.md'), 'machine-b-fresh\n');
+    const refusedFresh = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refusedFresh.status).not.toBe(0);
+    expect(refusedFresh.stderr).toContain('projects/fresh-app/');
+    expect(refusedFresh.stderr).not.toContain('projects/legacy-shared/');
+    expect(fs.existsSync(path.join(machineB, 'projects/fresh-app/decisions.jsonl'))).toBe(false);
+
+    // With the foreign files moved away, the repeat restore still works, and the
+    // bucket this machine already tracks takes the marker the other machine added.
+    fs.unlinkSync(path.join(machineB, 'projects/fresh-app/notes.md'));
+    const ok = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(ok.status).toBe(0);
+    expect(fs.readFileSync(path.join(machineB, 'projects/fresh-app/decisions.jsonl'), 'utf-8')).toContain('from-A-fresh');
+    expect(fs.readFileSync(path.join(machineB, 'projects/legacy-shared/.repo-identity'), 'utf-8').trim()).toBe('git:/machine-b/legacy-shared/.git');
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-app/decisions.jsonl'), 'utf-8')).toContain('from-A');
+    expect(fs.readFileSync(path.join(machineB, 'projects/shared-app/.repo-identity'), 'utf-8').trim()).toBe('remote:example.invalid/acme/shared-app');
+    expect(fs.readFileSync(path.join(machineB, 'projects/shared-app/learnings.jsonl'), 'utf-8')).toContain('"skill":"a2"');
+  });
+
+  test('an incoming bucket with no .repo-identity never merges into a locally owned bucket, while an already shared bucket keeps syncing', () => {
+    initPair();
+    // Machine A works in a repository with no remote: its git: marker never syncs.
+    for (const slug of ['app', 'app2']) {
+      fs.mkdirSync(path.join(machineA, `projects/${slug}`), { recursive: true });
+      fs.writeFileSync(path.join(machineA, `projects/${slug}/.repo-identity`), `git:/machine-a/${slug}/.git\n`);
+      fs.writeFileSync(path.join(machineA, `projects/${slug}/decisions.jsonl`), `{"id":"d1","decision":"from-A-${slug}"}\n`);
+      expect(run(['gstack-brain-enqueue', `projects/${slug}/decisions.jsonl`], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    }
+    // A bucket both machines will share before either one has a marker.
+    fs.mkdirSync(path.join(machineA, 'projects/shared'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/shared/learnings.jsonl'), '{"skill":"a","ts":"2026-04-22T10:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/shared/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    const remoteFiles = spawnSync('git', ['--git-dir=' + bareRemote, 'ls-tree', '-r', '--name-only', 'main'], {
+      encoding: 'utf-8',
+      timeout: 15_000,
+    }).stdout;
+    expect(remoteFiles).toContain('projects/app/decisions.jsonl');
+    expect(remoteFiles).not.toContain('.repo-identity');
+
+    // --pull: machine B owns projects/app for a different repository, with files of its own.
+    fs.mkdirSync(path.join(machineB, 'projects/app'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/app/.repo-identity'), 'remote:example.invalid/org/app\n');
+    fs.writeFileSync(path.join(machineB, 'projects/app/notes.md'), 'machine-b-notes\n');
+    const refusedPull = run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } });
+    expect(refusedPull.status).not.toBe(0);
+    expect(fs.existsSync(path.join(machineB, 'projects/app/decisions.jsonl'))).toBe(false);
+    expect(fs.existsSync(path.join(machineB, 'projects/shared/learnings.jsonl'))).toBe(false);
+
+    // A bucket holding only the marker has nothing to mix: the pull lands.
+    fs.unlinkSync(path.join(machineB, 'projects/app/notes.md'));
+    fs.mkdirSync(path.join(machineB, 'projects/app2'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/app2/.repo-identity'), 'remote:example.invalid/org/app2\n');
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(fs.readFileSync(path.join(machineB, 'projects/app/decisions.jsonl'), 'utf-8')).toContain('from-A-app');
+    expect(fs.readFileSync(path.join(machineB, 'projects/app/.repo-identity'), 'utf-8').trim()).toBe('remote:example.invalid/org/app');
+    expect(fs.existsSync(path.join(machineB, 'projects/shared/learnings.jsonl'))).toBe(true);
+
+    // 3-way merge: machine A publishes a new markerless bucket while machine B
+    // commits its own owned bucket of the same name; the retry merge refuses.
+    fs.mkdirSync(path.join(machineA, 'projects/app3'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/app3/.repo-identity'), 'git:/machine-a/app3/.git\n');
+    fs.writeFileSync(path.join(machineA, 'projects/app3/decisions.jsonl'), '{"id":"d3","decision":"from-A-app3"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/app3/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    fs.mkdirSync(path.join(machineB, 'projects/app3'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/app3/.repo-identity'), 'remote:example.invalid/org/app3\n');
+    fs.writeFileSync(path.join(machineB, 'projects/app3/learnings.jsonl'), '{"skill":"b3","ts":"2026-04-22T11:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/app3/learnings.jsonl'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    const stFail = JSON.parse(fs.readFileSync(path.join(machineB, '.brain-sync-status.json'), 'utf-8'));
+    expect(stFail.status).toBe('push_failed');
+    expect(stFail.message).toContain('projects/app3/');
+    expect(fs.existsSync(path.join(machineB, 'projects/app3/decisions.jsonl'))).toBe(false);
+    const remoteApp3 = spawnSync('git', ['--git-dir=' + bareRemote, 'ls-tree', '-r', '--name-only', 'main', '--', 'projects/app3'], {
+      encoding: 'utf-8',
+      timeout: 15_000,
+    }).stdout;
+    expect(remoteApp3).not.toContain('learnings.jsonl');
+  });
+
+  test('a bucket already in the shared history keeps merging after one machine gains a .repo-identity', () => {
+    initPair();
+    const learnRel = 'projects/shared/learnings.jsonl';
+    fs.mkdirSync(path.join(machineA, 'projects/shared'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, learnRel), '{"skill":"a","ts":"2026-04-22T10:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', learnRel], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+
+    // Machine A (still without a marker) publishes another entry.
+    fs.appendFileSync(path.join(machineA, learnRel), '{"skill":"a2","ts":"2026-04-22T10:01:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', learnRel], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Machine B upgraded: it now owns the shared bucket and has its own new entry.
+    fs.writeFileSync(path.join(machineB, 'projects/shared/.repo-identity'), 'remote:example.invalid/acme/shared\n');
+    fs.appendFileSync(path.join(machineB, learnRel), '{"skill":"b","ts":"2026-04-22T10:02:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', learnRel], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    const st = JSON.parse(fs.readFileSync(path.join(machineB, '.brain-sync-status.json'), 'utf-8'));
+    expect(st.status).toBe('ok');
+    const merged = fs.readFileSync(path.join(machineB, learnRel), 'utf-8');
+    expect(merged).toContain('"skill":"a2"');
+    expect(merged).toContain('"skill":"b"');
+
+    // A later markerless push from machine A still pulls into the owned, shared bucket.
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    fs.appendFileSync(path.join(machineA, learnRel), '{"skill":"a3","ts":"2026-04-22T10:03:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', learnRel], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(fs.readFileSync(path.join(machineB, learnRel), 'utf-8')).toContain('"skill":"a3"');
+  });
+  test('files a machine committed on its own in a markerless bucket still count as unowned when the bucket is new to the shared history', () => {
+    initPair();
+    // Machine A publishes an owned bucket.
+    fs.mkdirSync(path.join(machineA, 'projects/app4'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/app4/.repo-identity'), 'remote:example.invalid/alpha/app4\n');
+    fs.writeFileSync(path.join(machineA, 'projects/app4/decisions.jsonl'), '{"id":"d4","decision":"from-A"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/app4/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Machine B independently commits a markerless bucket of the same name (never shared with A).
+    fs.mkdirSync(path.join(machineB, 'projects/app4'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/app4/learnings.jsonl'), '{"skill":"b4","ts":"2026-04-22T11:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/app4/learnings.jsonl'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+
+    // The retry merge refuses, leaving both sides as they were...
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    const st = JSON.parse(fs.readFileSync(path.join(machineB, '.brain-sync-status.json'), 'utf-8'));
+    expect(st.status).toBe('push_failed');
+    expect(st.message).toContain('projects/app4/');
+    expect(fs.existsSync(path.join(machineB, 'projects/app4/.repo-identity'))).toBe(false);
+    expect(fs.existsSync(path.join(machineB, 'projects/app4/decisions.jsonl'))).toBe(false);
+
+    // ...and a repeat restore refuses before copying the incoming owner over the committed local files.
+    const refusedRestore = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refusedRestore.status).not.toBe(0);
+    expect(refusedRestore.stderr).toContain('projects/app4/');
+    expect(fs.existsSync(path.join(machineB, 'projects/app4/.repo-identity'))).toBe(false);
+    expect(fs.existsSync(path.join(machineB, 'projects/app4/decisions.jsonl'))).toBe(false);
+    const remoteApp4 = spawnSync('git', ['--git-dir=' + bareRemote, 'ls-tree', '-r', '--name-only', 'main', '--', 'projects/app4'], {
+      encoding: 'utf-8',
+      timeout: 15_000,
+    }).stdout;
+    expect(remoteApp4).not.toContain('learnings.jsonl');
+  });
+
+  test('repeat restore refuses before overwriting an overlapping untracked local file in an unowned bucket', () => {
+    initPair();
+    // Machine A publishes an owned bucket containing decisions.jsonl.
+    fs.mkdirSync(path.join(machineA, 'projects/app5'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/app5/.repo-identity'), 'remote:example.invalid/alpha/app5\n');
+    fs.writeFileSync(path.join(machineA, 'projects/app5/decisions.jsonl'), '{"id":"a5","decision":"from-A"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/app5/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Machine B has an initialized artifacts repo (repeat restore) and an unsynced,
+    // untracked local decisions.jsonl in the same slug with no .repo-identity.
+    fs.mkdirSync(path.join(machineB, 'projects/app5'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/app5/decisions.jsonl'), '{"id":"b5","decision":"from-B-unsynced"}\n');
+
+    const refusedRestore = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refusedRestore.status).not.toBe(0);
+    expect(refusedRestore.stderr).toContain('projects/app5/');
+    expect(fs.existsSync(path.join(machineB, 'projects/app5/.repo-identity'))).toBe(false);
+    expect(fs.readFileSync(path.join(machineB, 'projects/app5/decisions.jsonl'), 'utf-8')).toContain('from-B-unsynced');
+  });
+
+  test('shared-history bucket adopts incoming .repo-identity despite local untracked state while non-base buckets stay fail-closed', () => {
+    initPair();
+    // Both machines share projects/acme-two/learnings.jsonl before v3 (no .repo-identity yet).
+    fs.mkdirSync(path.join(machineA, 'projects/acme-two'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/acme-two/learnings.jsonl'), '{"skill":"a1","ts":"2026-04-22T10:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/acme-two/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+
+    // Machine B has ordinary local untracked state in the shared bucket.
+    fs.mkdirSync(path.join(machineB, 'projects/acme-two/checkpoints'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/acme-two/checkpoints/x.md'), '# local checkpoint\n');
+    fs.writeFileSync(path.join(machineB, 'projects/acme-two/question-log.jsonl'), '{"q":1}\n');
+    fs.mkdirSync(path.join(machineB, 'projects/acme-two/pregate/runs'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/acme-two/pregate/runs/r1.json'), '{}');
+
+    // Machine A upgrades acme-two with .repo-identity and pushes.
+    fs.writeFileSync(path.join(machineA, 'projects/acme-two/.repo-identity'), 'remote:example.invalid/acme/two\n');
+    fs.appendFileSync(path.join(machineA, 'projects/acme-two/learnings.jsonl'), '{"skill":"a2","ts":"2026-04-22T10:01:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/acme-two/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Machine B's --once push of an unrelated bucket must NOT wedge on acme-two's untracked local state.
+    fs.mkdirSync(path.join(machineB, 'projects/zz'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/zz/learnings.jsonl'), '{"skill":"zz","ts":"2026-04-22T10:02:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/zz/learnings.jsonl'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    const stOnce = JSON.parse(fs.readFileSync(path.join(machineB, '.brain-sync-status.json'), 'utf-8'));
+    expect(stOnce.status).toBe('ok');
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-two/.repo-identity'), 'utf-8').trim()).toBe('remote:example.invalid/acme/two');
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-two/checkpoints/x.md'), 'utf-8')).toBe('# local checkpoint\n');
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-two/question-log.jsonl'), 'utf-8')).toBe('{"q":1}\n');
+
+    // Second shared bucket: verify --pull succeeds with local checkpoints/.
+    fs.mkdirSync(path.join(machineA, 'projects/acme-pull'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/acme-pull/learnings.jsonl'), '{"skill":"p1","ts":"2026-04-22T10:03:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/acme-pull/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+
+    fs.mkdirSync(path.join(machineB, 'projects/acme-pull/checkpoints'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/acme-pull/checkpoints/p.md'), '# pull checkpoint\n');
+    fs.writeFileSync(path.join(machineA, 'projects/acme-pull/.repo-identity'), 'remote:example.invalid/acme/pull\n');
+    fs.appendFileSync(path.join(machineA, 'projects/acme-pull/learnings.jsonl'), '{"skill":"p2","ts":"2026-04-22T10:04:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/acme-pull/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-pull/.repo-identity'), 'utf-8').trim()).toBe('remote:example.invalid/acme/pull');
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-pull/checkpoints/p.md'), 'utf-8')).toBe('# pull checkpoint\n');
+
+    // Third shared bucket: verify repeat gstack-brain-restore also succeeds with local checkpoints/.
+    fs.mkdirSync(path.join(machineA, 'projects/acme-restore'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/acme-restore/learnings.jsonl'), '{"skill":"r1","ts":"2026-04-22T10:05:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/acme-restore/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+
+    fs.mkdirSync(path.join(machineB, 'projects/acme-restore/checkpoints'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/acme-restore/checkpoints/r.md'), '# restore checkpoint\n');
+    fs.writeFileSync(path.join(machineA, 'projects/acme-restore/.repo-identity'), 'remote:example.invalid/acme/restore\n');
+    fs.appendFileSync(path.join(machineA, 'projects/acme-restore/learnings.jsonl'), '{"skill":"r2","ts":"2026-04-22T10:06:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/acme-restore/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    const restoreOk = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(restoreOk.status, restoreOk.stderr).toBe(0);
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-restore/.repo-identity'), 'utf-8').trim()).toBe('remote:example.invalid/acme/restore');
+    expect(fs.readFileSync(path.join(machineB, 'projects/acme-restore/checkpoints/r.md'), 'utf-8')).toBe('# restore checkpoint\n');
+
+    // Non-base bucket with ONLY untracked local checkpoints/ must STILL fail closed in both sync and restore.
+    fs.mkdirSync(path.join(machineA, 'projects/foreign-only'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/foreign-only/.repo-identity'), 'remote:example.invalid/alpha/foreign-only\n');
+    fs.writeFileSync(path.join(machineA, 'projects/foreign-only/decisions.jsonl'), '{"id":"f1","decision":"from-A"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/foreign-only/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    fs.mkdirSync(path.join(machineB, 'projects/foreign-only/checkpoints'), { recursive: true });
+    fs.writeFileSync(path.join(machineB, 'projects/foreign-only/checkpoints/local.md'), '# foreign local\n');
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).not.toBe(0);
+    expect(fs.existsSync(path.join(machineB, 'projects/foreign-only/.repo-identity'))).toBe(false);
+    const restoreForeign = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(restoreForeign.status).not.toBe(0);
+    expect(restoreForeign.stderr).toContain('projects/foreign-only/');
+    expect(fs.existsSync(path.join(machineB, 'projects/foreign-only/.repo-identity'))).toBe(false);
+  });
+
+  test('repeat restore refuses before overwriting an untracked local file matching an incoming path in a shared-history bucket', () => {
+    initPair();
+    // Both machines share projects/shared-clobber/learnings.jsonl before v3 (no .repo-identity, no decisions.jsonl).
+    fs.mkdirSync(path.join(machineA, 'projects/shared-clobber'), { recursive: true });
+    fs.writeFileSync(path.join(machineA, 'projects/shared-clobber/learnings.jsonl'), '{"skill":"s1","ts":"2026-04-22T10:00:00Z"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/shared-clobber/learnings.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--pull'], { env: { GSTACK_HOME: machineB } }).status).toBe(0);
+
+    // Machine A upgrades with .repo-identity and adds decisions.jsonl.
+    fs.writeFileSync(path.join(machineA, 'projects/shared-clobber/.repo-identity'), 'remote:example.invalid/acme/shared-clobber\n');
+    fs.writeFileSync(path.join(machineA, 'projects/shared-clobber/decisions.jsonl'), '{"id":"a1","decision":"from-A-backup"}\n');
+    expect(run(['gstack-brain-enqueue', 'projects/shared-clobber/decisions.jsonl'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+    expect(run(['gstack-brain-sync', '--once'], { env: { GSTACK_HOME: machineA } }).status).toBe(0);
+
+    // Machine B has an untracked local decisions.jsonl (not in HEAD) in that shared bucket.
+    fs.writeFileSync(path.join(machineB, 'projects/shared-clobber/decisions.jsonl'), '{"id":"b1","decision":"from-B-unsynced"}\n');
+
+    const refused = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('projects/shared-clobber/');
+    expect(fs.readFileSync(path.join(machineB, 'projects/shared-clobber/decisions.jsonl'), 'utf-8')).toContain('from-B-unsynced');
+    expect(fs.existsSync(path.join(machineB, 'projects/shared-clobber/.repo-identity'))).toBe(false);
+
+    // Even when Machine B already has the matching local .repo-identity, repeat restore still refuses to clobber untracked decisions.jsonl.
+    fs.writeFileSync(path.join(machineB, 'projects/shared-clobber/.repo-identity'), 'remote:example.invalid/acme/shared-clobber\n');
+    const refusedMatchingId = run(['gstack-brain-restore', bareRemote], { env: { GSTACK_HOME: machineB } });
+    expect(refusedMatchingId.status).not.toBe(0);
+    expect(refusedMatchingId.stderr).toContain('projects/shared-clobber/decisions.jsonl');
+    expect(fs.readFileSync(path.join(machineB, 'projects/shared-clobber/decisions.jsonl'), 'utf-8')).toContain('from-B-unsynced');
   });
 });

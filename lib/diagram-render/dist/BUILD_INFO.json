@@ -1,13 +1,13 @@
 {
   "name": "gstack-diagram-render",
-  "sha256": "da9c363071afbe79e06807bd1e67dbacc1123187db7b99e2608dd4a1a9567e94",
-  "srcSha256": "07238fae312bc0444f62b0a0a3404a8a38c45cef505aa1528c60a0ded17cbe06",
-  "bytes": 9645479,
-  "bunVersion": "1.3.13",
+  "sha256": "0bd712940ac9613fcbd9eb9211308a79f6543ea238fa6c72877e6591fa4b85a6",
+  "srcSha256": "c52d59d7323d116f1e5a9b784a367b0172a46d7509f0670503fd72044c753138",
+  "bytes": 7920018,
+  "bunVersion": "1.4.4",
   "deps": {
-    "@excalidraw/excalidraw": "0.18.0",
-    "@excalidraw/mermaid-to-excalidraw": "1.1.2",
-    "mermaid": "11.12.2",
+    "@excalidraw/excalidraw": "0.18.1",
+    "@excalidraw/mermaid-to-excalidraw": "2.2.2",
+    "mermaid": "11.16.1",
     "react": "18.3.1",
     "react-dom": "18.3.1"
   }

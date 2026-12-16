@@ -1,5 +1,7 @@
 # Browser / sidebar / server internals
 
+> **Scope:** this is the internals reference for gstack's own browser engine — the `browse` daemon, GStack Browser, the sidebar extension. That engine is the automatic **fallback** when the Aside browser is not installed or not running (Linux, Windows, a closed Aside app); Aside is what every skill drives first. The Aside contract lives in `scripts/resolvers/aside.ts` and [BROWSER.md](../BROWSER.md).
+
 Moved verbatim from CLAUDE.md (token-load reduction). These are the
 load-bearing invariants for `browse/src/server.ts`, the Chrome extension,
 the sidebar PTY, SSE endpoints, CDP sessions, and the sidebar security
@@ -19,11 +21,12 @@ here usually trace to not understanding the cross-component flow.
 
 **Embedder terminal-agent ownership** (v1.42.1.0+, identity-based kill v1.44.0.0+).
 `buildFetchHandler` in `browse/src/server.ts` accepts `ServerConfig.ownsTerminalAgent?:
-boolean` (default `true`). When `true`, factory shutdown runs the full teardown:
-identity-based kill via `killAgentByRecord(readAgentRecord(stateDir))` from
-`browse/src/terminal-agent-control.ts` plus `safeUnlinkQuiet` on
-`<stateDir>/terminal-port`, `<stateDir>/terminal-internal-token`, and
-`<stateDir>/terminal-agent-pid` (the per-boot agent record introduced in v1.44).
+boolean` (default `true`). When `true`, factory shutdown acquires
+`acquireAgentStateLock(stateDir)` and checks daemon ownership. It removes
+`terminal-port`, `terminal-internal-token`, and the matching `terminal-agent-pid`
+record only when the recorded agent is absent, already dead, or confirmed stopped
+by `stopAgentByRecord`. Uncertain identity or exit, an unavailable lock, or
+successor-owned daemon state leaves those files intact.
 Embedders (e.g. the gbrowser phoenix overlay) that pre-launch their own PTY
 server must pass `false` so their discovery files survive gstack teardown cycles.
 The flag is the third caller-owned teardown gate in `ServerConfig` (alongside
@@ -62,7 +65,7 @@ flows through `POST /pty-session` only. Don't add any token to `/health`.
 **Transport-layer security** (v1.6.0.0+). When `pair-agent` starts an ngrok tunnel,
 the daemon binds two HTTP listeners: a local listener (127.0.0.1, full command
 surface, never forwarded) and a tunnel listener (locked allowlist: `/connect`,
-`/command` with a scoped token + 26-command browser-driving allowlist,
+`/command` with a scoped token + 25-command browser-driving allowlist,
 `/sidebar-chat`). ngrok forwards only the tunnel port. Root tokens over the tunnel
 return 403. SSE endpoints use a 30-minute HttpOnly `gstack_sse` cookie minted via
 `POST /sse-session` (never valid against `/command`). Tunnel-surface rejections go
@@ -159,5 +162,6 @@ file lost its only writer when sidebar-agent.ts was ripped, so the shield
 reported a permanent 'inactive' or a stale false-green 'protected' from
 leftover disk state. The live defenses (L1-L3 filters, L4 sidecar on the
 inject-scan path) report through their own call sites, never through
-/health. `browse/test/server-security-surface.test.ts` pins both the
-removal and the live L4 wiring. Do not re-document these as live.
+/health. `browse/test/extension-token.test.ts` pins the removal on the real
+/health body and `browse/test/pty-inject-scan.test.ts` pins the live L4
+wiring behaviorally. Do not re-document these as live.

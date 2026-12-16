@@ -14,12 +14,17 @@
  */
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
-const ROOT = path.resolve(import.meta.dir, "..", "lib", "diagram-render");
-const DIST_HTML = path.join(ROOT, "dist", "diagram-render.html");
-const BUILD_INFO = path.join(ROOT, "dist", "BUILD_INFO.json");
+// Repo-relative segment runs, so the pre-gate's import graph sees that this
+// test owns the committed bundle, its BUILD_INFO and the build script.
+const REPO = path.resolve(import.meta.dir, "..");
+const ROOT = path.join(REPO, "lib", "diagram-render");
+const DIST_HTML = path.join(REPO, "lib", "diagram-render", "dist", "diagram-render.html");
+const BUILD_INFO = path.join(REPO, "lib", "diagram-render", "dist", "BUILD_INFO.json");
+const BUILD_SCRIPT = path.join(REPO, "lib", "diagram-render", "scripts", "build.ts");
 
 describe("diagram-render bundle drift", () => {
   test("dist hash matches BUILD_INFO (tamper check)", async () => {
@@ -36,15 +41,41 @@ describe("diagram-render bundle drift", () => {
     expect(info.deps).toEqual(pkg.dependencies);
   });
 
+  test("the bundled DOMPurify is the package.json override, and no other version", async () => {
+    const html = await Bun.file(DIST_HTML).text();
+    const pkg = await Bun.file(path.join(ROOT, "package.json")).json();
+    const versions = [...html.matchAll(/@license DOMPurify (\d+\.\d+\.\d+)/g)].map(m => m[1]);
+    expect(versions).toEqual([pkg.overrides.dompurify]);
+    expect(html).toContain(`version="${pkg.overrides.dompurify}"`);
+  });
+
+  test("the bundle carries no Google API key: excalidraw's Firebase config literal is emptied", async () => {
+    const html = await Bun.file(DIST_HTML).text();
+    expect(html).not.toMatch(/AIza[0-9A-Za-z_-]{35}/);
+    expect(html).toContain("VITE_APP_FIREBASE_CONFIG:'{}'");
+  });
+
+  test("the bundle embeds no host build path (path-deterministic across staging dirs)", async () => {
+    const html = await Bun.file(DIST_HTML).text();
+    expect(html).not.toMatch(/__dirname\s*=\s*["'](?:\/|[A-Za-z]:\\\\)/);
+    expect(html).not.toMatch(/__filename\s*=\s*["'](?:\/|[A-Za-z]:\\\\)/);
+    expect(html).not.toMatch(/["']\/(?:workspace|Users|home|tmp|var|github|root)\/[^"']*diagram-render/);
+  });
+
   test("BUILD_INFO srcSha256 matches src on disk (edited-src-forgot-rebuild guard)", async () => {
     // The deep rebuild check below needs node_modules, which CI doesn't
     // install for this nested package — this tier-1.5 fingerprint catches a
     // src edit committed without a rebuild using nothing but file hashes.
     const info = await Bun.file(BUILD_INFO).json();
-    const srcSha = createHash("sha256")
-      .update(await Bun.file(path.join(ROOT, "src", "entry.ts")).text())
-      .update(await Bun.file(path.join(ROOT, "scripts", "build.ts")).text())
-      .digest("hex");
+    const srcDir = path.join(ROOT, "src");
+    const srcFiles = readdirSync(srcDir).filter((f) => f.endsWith(".ts")).sort();
+    const srcHash = createHash("sha256");
+    for (const f of srcFiles) {
+      srcHash.update(f + "\0");
+      srcHash.update(await Bun.file(path.join(srcDir, f)).text());
+    }
+    srcHash.update(await Bun.file(BUILD_SCRIPT).text());
+    const srcSha = srcHash.digest("hex");
     expect(srcSha).toBe(info.srcSha256);
   });
 
@@ -86,10 +117,24 @@ describe("diagram-render bundle drift", () => {
     "deep: fresh build reproduces committed dist",
     async () => {
       const before = await Bun.file(BUILD_INFO).json();
-      const proc = Bun.spawnSync(["bun", "run", "scripts/build.ts"], { cwd: ROOT });
-      expect(proc.exitCode).toBe(0);
-      const after = await Bun.file(BUILD_INFO).json();
-      expect(after.sha256).toBe(before.sha256);
+      const stage = mkdtempSync(path.join(os.tmpdir(), "diagram-render-drift-"));
+      try {
+        cpSync(path.join(ROOT, "package.json"), path.join(stage, "package.json"));
+        cpSync(path.join(ROOT, "src"), path.join(stage, "src"), { recursive: true });
+        cpSync(path.join(ROOT, "scripts"), path.join(stage, "scripts"), { recursive: true });
+        mkdirSync(path.join(stage, "dist"), { recursive: true });
+        symlinkSync(nodeModules, path.join(stage, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+        const proc = Bun.spawnSync([process.execPath, "run", "scripts/build.ts"], { cwd: stage, timeout: 120_000 });
+        expect(proc.exitCode).toBe(0);
+        const after = await Bun.file(path.join(stage, "dist", "BUILD_INFO.json")).json();
+        const builtHtml = await Bun.file(path.join(stage, "dist", "diagram-render.html")).bytes();
+        const builtSha = createHash("sha256").update(builtHtml).digest("hex");
+        expect(after.sha256).toBe(before.sha256);
+        expect(after.srcSha256).toBe(before.srcSha256);
+        expect(builtSha).toBe(before.sha256);
+      } finally {
+        rmSync(stage, { recursive: true, force: true });
+      }
     },
     60000,
   );

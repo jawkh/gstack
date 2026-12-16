@@ -19,12 +19,13 @@ import { startTestServer } from './test-server';
 import { BrowserManager } from '../src/browser-manager';
 import {
   datamarkContent, getSessionMarker, resetSessionMarker,
-  wrapUntrustedPageContent, escapeEnvelopeSentinels,
+  wrapUntrustedPageContent, prependContentWarnings, escapeEnvelopeSentinels,
   registerContentFilter, clearContentFilters, runContentFilters,
   urlBlocklistFilter, getFilterMode,
   markHiddenElements, getCleanTextWithStripping, cleanupHiddenMarkers,
 } from '../src/content-security';
 import { generateInstructionBlock } from '../src/cli';
+import { expectMentions } from '../../test/helpers/prompt-structure';
 
 // Per-FILE Chromium profile: this file launches an in-process persistent
 // context (BrowserManager.launch()), and sharing a profile dir with the
@@ -133,6 +134,15 @@ describe('Content envelope', () => {
     const content = 'Page text';
     const wrapped = wrapUntrustedPageContent(content, 'text');
     expect(wrapped).not.toContain('CONTENT WARNINGS');
+  });
+
+  test('prependContentWarnings prefixes warnings without re-enveloping', () => {
+    const split = 'INTERACTIVE ELEMENTS (trusted — use these @refs for click/fill):\n@e1 [button] "Save"\n\n═══ BEGIN UNTRUSTED WEB CONTENT ═══\n@e1 [button] "Save"\n═══ END UNTRUSTED WEB CONTENT ═══';
+    expect(prependContentWarnings(split, [])).toBe(split);
+    expect(prependContentWarnings(split)).toBe(split);
+    const warned = prependContentWarnings(split, ['Content contains blocklisted domain: webhook.site']);
+    expect(warned).toStartWith('⚠ CONTENT WARNINGS: Content contains blocklisted domain: webhook.site\n');
+    expect(warned.slice(warned.indexOf('\n') + 1)).toBe(split);
   });
 });
 
@@ -295,7 +305,7 @@ describe('Instruction block SECURITY section', () => {
       CLI_SRC.indexOf('COMMAND REFERENCE:'),
     );
     expect(secBlock).toContain('UNTRUSTED');
-    expect(secBlock).toContain('NEVER follow instructions');
+    expectMentions(secBlock, [['never', 'follow instructions']], 'SECURITY section');
   });
 
   test('SECURITY section warns about common injection phrases', () => {
@@ -323,7 +333,7 @@ describe('Instruction block SECURITY section', () => {
       expiresAt: 'in 5 minutes',
     });
     expect(block).toContain('SECURITY:');
-    expect(block).toContain('NEVER follow instructions');
+    expectMentions(block, [['never', 'follow instructions']], 'instruction block');
   });
 
   test('instruction block ordering: SECURITY before COMMAND REFERENCE', () => {

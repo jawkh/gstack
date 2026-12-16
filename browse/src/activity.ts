@@ -15,6 +15,7 @@
  */
 
 import { CircularBuffer } from './buffers';
+import { redactRunCodeArgsForLog } from './run-code-constants';
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -91,6 +92,17 @@ export function filterArgs(command: string, args: string[]): string[] {
     return ['[REDACTED]'];
   }
 
+  // run-code: never emit script source into the activity feed (including nested chain/tab-each)
+  if (command === 'run-code') {
+    return redactRunCodeArgsForLog(args);
+  }
+  if (command === 'tab-each' && args[0] === 'run-code') {
+    return ['run-code', ...redactRunCodeArgsForLog(args.slice(1))];
+  }
+  if (command === 'chain' && args.some(a => /\brun-code\b/.test(a))) {
+    return ['[REDACTED:run-code]'];
+  }
+
   // URL args: redact sensitive query params
   return args.map(arg => {
     if (arg.startsWith('http://') || arg.startsWith('https://')) {
@@ -113,12 +125,12 @@ export function filterArgs(command: string, args: string[]): string[] {
 }
 
 /**
- * Truncate result text for streaming (max 200 chars).
+ * Truncate text fields for streaming and bounded ring-buffer retention.
  */
-function truncateResult(result: string | undefined): string | undefined {
-  if (!result) return undefined;
-  if (result.length <= 200) return result;
-  return result.substring(0, 200) + '...';
+function truncateText(text: string | undefined, maxLen: number): string | undefined {
+  if (!text) return undefined;
+  if (text.length <= maxLen) return text;
+  return text.substring(0, maxLen) + '...';
 }
 
 // ─── Public API ─────────────────────────────────────────────────
@@ -132,7 +144,8 @@ export function emitActivity(entry: Omit<ActivityEntry, 'id' | 'timestamp'>): Ac
     id: nextId++,
     timestamp: Date.now(),
     args: entry.args ? filterArgs(entry.command || '', entry.args) : undefined,
-    result: truncateResult(entry.result),
+    result: truncateText(entry.result, 200),
+    error: truncateText(entry.error, 500),
   };
   activityBuffer.push(full);
 

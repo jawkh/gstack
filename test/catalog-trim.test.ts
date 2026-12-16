@@ -1,8 +1,7 @@
 /**
  * Unit tests for catalog-trim helpers (gen-skill-docs.ts T4 functions).
  *
- * splitCatalogDescription, buildTrimmedDescription, buildWhenToInvokeSection,
- * applyCatalogTrim — these handle every skill's frontmatter rewrite at gen
+ * splitCatalogDescription, buildTrimmedDescription, applyCatalogTrim — these handle every skill's frontmatter rewrite at gen
  * time. Two bugs already shipped here:
  *
  *   v1.45.0.0 design-consultation: when the first sentence exceeded 200 chars,
@@ -21,7 +20,6 @@ import { describe, test, expect } from 'bun:test';
 import {
   splitCatalogDescription,
   buildTrimmedDescription,
-  buildWhenToInvokeSection,
   applyCatalogTrim,
   toYamlInlineScalar,
 } from '../scripts/gen-skill-docs';
@@ -227,40 +225,68 @@ describe('buildTrimmedDescription', () => {
     });
     expect(out).toBe('Lead with whitespace. (gstack)');
   });
-});
 
-describe('buildWhenToInvokeSection', () => {
-  test('produces markdown H2 with routing prose and voice line', () => {
-    const out = buildWhenToInvokeSection({
-      lead: 'Lead.',
-      routingProse: 'Use when asked to ship.',
-      voiceLine: 'Voice triggers (speech-to-text aliases): "ship it".',
-      hasGstackTag: true,
-    });
-    expect(out).toContain('## When to invoke this skill');
-    expect(out).toContain('Use when asked to ship.');
-    expect(out).toContain('Voice triggers');
+  // GSTA-558: a lead alone says what a skill is, not when to load it, so the Claude catalog keeps a when-to-use clause.
+  const parts = (lead: string, routingProse = '') => ({ lead, routingProse, voiceLine: null, hasGstackTag: true });
+
+  test('adds the triggers list as the when-to-use clause', () => {
+    const out = buildTrimmedDescription(parts('Pre-landing PR review.', 'Use when asked to review.'), ['review my changes', 'look over my diff']);
+    expect(out).toBe('Pre-landing PR review. Use for: review my changes, look over my diff. (gstack)');
   });
 
-  test('omits routing block when routingProse is empty', () => {
-    const out = buildWhenToInvokeSection({
-      lead: 'Lead.',
-      routingProse: '',
-      voiceLine: null,
-      hasGstackTag: true,
-    });
-    expect(out).toContain('## When to invoke this skill');
-    expect(out).not.toContain('Use when');
+  test('keeps only the triggers that fit the clause cap', () => {
+    const out = buildTrimmedDescription(parts('Lead.'), ['first trigger here', 'second trigger here', 'third trigger here', 'fourth trigger here']);
+    expect(out).toBe('Lead. Use for: first trigger here, second trigger here. (gstack)');
   });
 
-  test('emits even when only voice line is present', () => {
-    const out = buildWhenToInvokeSection({
-      lead: 'Lead.',
-      routingProse: '',
-      voiceLine: 'Voice triggers: x.',
-      hasGstackTag: true,
-    });
-    expect(out).toContain('Voice triggers: x.');
+  test('without triggers, uses the "Use when" sentence from the routing prose', () => {
+    const out = buildTrimmedDescription(parts('Quick fix.', 'Applies a patch. Use when asked to fix it. Proactively suggest it.'));
+    expect(out).toBe('Quick fix. Use when asked to fix it. (gstack)');
+  });
+
+  test('a lead that is already the "Use when" sentence is not repeated', () => {
+    expect(buildTrimmedDescription(parts('Use when you review a diff.', 'Checks it.'))).toBe('Use when you review a diff. (gstack)');
+  });
+
+  test('without triggers or a "Use when" sentence, the lead stands alone', () => {
+    expect(buildTrimmedDescription(parts('A long lead sentence that says what the skill does.', 'More detail here.'))).toBe('A long lead sentence that says what the skill does. (gstack)');
+  });
+
+  test('a lead that fills the catalog line gets no clause', () => {
+    const lead = 'x'.repeat(200) + '.';
+    expect(buildTrimmedDescription(parts(lead), ['review my changes'])).toBe(lead + ' (gstack)');
+  });
+
+  test('preserves a short negative-trigger boundary sentence when it fits with triggers under 160 chars', () => {
+    const out = buildTrimmedDescription(
+      parts('Find low-value tests.', 'Report-only unless you approve a batch. Use when auditing tests.'),
+      ['audit the test suite', 'find low-value tests'],
+    );
+    expect(out).toBe('Find low-value tests. Report-only unless you approve a batch. Use for: audit the test suite, find low-value tests. (gstack)');
+    expect(out.length).toBeLessThanOrEqual(160);
+  });
+
+  test('does not duplicate a boundary when the lead already carries one', () => {
+    const out = buildTrimmedDescription(
+      parts('Find duplicates (report-only).', 'Recommendations only. Use when deduplicating.'),
+      ['find code worth sharing'],
+    );
+    expect(out).toBe('Find duplicates (report-only). Use for: find code worth sharing. (gstack)');
+  });
+
+  test('skips a boundary sentence when keeping it would starve the first trigger or exceed 160 chars', () => {
+    const lead = 'Ship it: merge the base, run tests, review the diff, bump VERSION and CHANGELOG, push and create a PR.';
+    const out = buildTrimmedDescription(
+      parts(lead, 'Deploying is /land-and-deploy.'),
+      ['ship it', 'create a pr', 'push to main'],
+    );
+    expect(out).toBe(`${lead} Use for: ship it, create a pr, push to main. (gstack)`);
+    expect(out.length).toBeLessThanOrEqual(160);
+  });
+
+  test('does not repeat a trigger-sentence lead after appending a boundary sentence', () => {
+    const out = buildTrimmedDescription(parts('Use when testing.', 'Not for deployment.'));
+    expect(out).toBe('Use when testing. Not for deployment. (gstack)');
   });
 });
 
@@ -280,7 +306,7 @@ preamble-tier: 2
 Original body content here.
 `;
 
-  test('rewrites multi-line description into one-line + body section', () => {
+  test('rewrites multi-line description into one line and adds no body section', () => {
     const result = applyCatalogTrim(minimalSkill, 'example');
     expect(result).not.toBeNull();
     const { content, parts } = result!;
@@ -288,10 +314,13 @@ Original body content here.
     // description with an interior colon ("Example skill:") is YAML-quoted, so
     // the value is wrapped in double quotes — tolerate the optional quotes.
     expect(content).toMatch(/^description: "?Example skill:[^\n]*\(gstack\)"?\n/m);
-    // Body has the When to invoke section
-    expect(content).toContain('## When to invoke this skill');
-    expect(content).toContain('Use when asked to do an example task.');
-    expect(content).toContain('Proactively suggest when');
+    // The body gains no routing section: Claude Code reads a skill body only
+    // after invocation, so routing prose there routes nothing.
+    expect(content).not.toContain('## When to invoke this skill');
+    expect(content.slice(content.indexOf('\n---', 4))).not.toContain('Use when asked to do an example task.');
+    // The catalog line keeps the when-to-use sentence (GSTA-558) and drops the rest of the routing prose.
+    expect(content).toMatch(/^description: "?Example skill:[^\n]*\. Use when asked to do an example task\. \(gstack\)"?\n/m);
+    expect(content).not.toContain('Proactively suggest');
     // Original body still present
     expect(content).toContain('# Example body');
     expect(content).toContain('Original body content here.');

@@ -13,14 +13,20 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { spawn as nodeSpawn } from 'child_process';
 import { safeUnlink, safeUnlinkQuiet, safeKill, isProcessAlive } from './error-handling';
+import { readPidStartTime, readPidCmdline } from './xvfb';
 import { writeSecureFile, mkdirSecure } from './file-permissions';
-import { resolveConfig, ensureStateDir, readVersionHash, isPairAgentEnabled } from './config';
-import { parseProxyConfig, computeConfigHash, ProxyConfigError } from './proxy-config';
+import { resolveConfig, ensureStateDir, assertTrustedRelocatedStateFile, readVersionHash, isPairAgentEnabled, resolveChromiumProfile } from './config';
+import { resolveProxy, computeConfigHash, explicitDirect, ProxyConfigError, PROXY_TROUBLESHOOTING } from './proxy-config';
+import { publicOnlyFromEnv, PublicOnlyConfigError } from './public-only';
 import { redactProxyUrl } from './proxy-redact';
-import { spawnTerminalAgent } from './terminal-agent-control';
+import { spawnTerminalAgent, bunChildFlags } from './terminal-agent-control';
+import { profileOwner, ensureProjectProfile, runProfilesCommand } from './chromium-profiles';
 // Zero side effects on import (documented invariant in token-registry.ts) —
 // safe to pull the shared pairing default into the CLI.
 import { DEFAULT_PAIR_SCOPES } from './token-registry';
+import { isIdempotentRetry } from './commands';
+import { chooseSession, extractSession, systemProcLookup } from './session-name';
+import { dispatchRunCodeRequest, exitCodeForRunCodeError, preflightRunCodeCli, validateRunCodeBrowseTab, writeStreamFlushed } from './run-code-cli';
 
 const config = resolveConfig();
 const IS_WINDOWS = process.platform === 'win32';
@@ -83,8 +89,6 @@ export function resolveServerScript(
   );
 }
 
-const SERVER_SCRIPT = resolveServerScript();
-
 /**
  * On Windows, resolve the Node.js-compatible server bundle.
  * Falls back to null if not found (server will use Bun instead).
@@ -102,19 +106,82 @@ export function resolveNodeServerScript(
   // Compiled binary: browse/dist/browse → browse/dist/server-node.mjs
   if (execPath) {
     const adjacent = path.resolve(path.dirname(execPath), 'server-node.mjs');
-    if (fs.existsSync(adjacent)) return adjacent;
+    if (fs.existsSync(adjacent)) return reachesPlaywright(adjacent) ? adjacent : (sourceServerScript(execPath) ?? adjacent);
   }
 
   return null;
 }
 
-const NODE_SERVER_SCRIPT = IS_WINDOWS ? resolveNodeServerScript() : null;
+/** Node resolves the bundle's externals (playwright, …) by walking up from the bundle's directory. */
+function reachesPlaywright(script: string): boolean {
+  for (let dir = path.dirname(script); ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, 'node_modules', 'playwright', 'package.json'))) return true;
+    if (path.dirname(dir) === dir) return false;
+  }
+}
 
-// On Windows, hard-fail if server-node.mjs is missing — the Bun path is known broken.
-if (IS_WINDOWS && !NODE_SERVER_SCRIPT) {
-  throw new Error(
-    'server-node.mjs not found. Run `bun run build` to generate the Windows server bundle.'
-  );
+/**
+ * #3026: a host runtime root on Windows (~/.codex/skills/gstack, …) holds file
+ * copies of browse/dist and no node_modules, so its server-node.mjs cannot
+ * import playwright. setup records the source checkout in the root's
+ * .source-path; run that checkout's bundle, which sits beside node_modules.
+ * Refuses (throws) when the two builds differ.
+ */
+/**
+ * setup runs under Git Bash on Windows, so `.source-path` holds an MSYS path
+ * (`/d/a/gstack`). Node reads that as `\d\a\gstack` on the current drive,
+ * which does not exist, and the CLI fell back to the root's own bundle that
+ * cannot import playwright (windows-setup-e2e). Map the drive form to `D:/...`.
+ */
+export function nativeSourcePath(source: string, platform: NodeJS.Platform = process.platform): string {
+  const msys = platform === 'win32' ? /^\/([A-Za-z])(\/.*)?$/.exec(source) : null;
+  return msys ? `${msys[1]!.toUpperCase()}:${msys[2] ?? '/'}` : source;
+}
+
+function sourceServerScript(execPath: string): string | null {
+  const root = path.resolve(path.dirname(execPath), '..', '..');
+  let source: string;
+  try {
+    source = nativeSourcePath(fs.readFileSync(path.join(root, '.source-path'), 'utf8').trim());
+  } catch {
+    return null;
+  }
+  const script = path.join(source, 'browse', 'dist', 'server-node.mjs');
+  if (!path.isAbsolute(source) || !fs.existsSync(script) || !reachesPlaywright(script)) return null;
+  // The CLI here and the checkout's server must come from the same build
+  // (both write browse/dist/.version); a checkout rebuilt without refreshing
+  // this root would otherwise run a server its CLI does not match.
+  const cliVersion = readVersionHash(execPath);
+  const serverVersion = readVersionHash(script);
+  if (cliVersion && serverVersion && cliVersion !== serverVersion) {
+    throw new Error(
+      `this install's browse CLI (${root}, build ${cliVersion.slice(0, 12)}) and the gstack checkout's server bundle ` +
+      `(${source}, build ${serverVersion.slice(0, 12)}) are from different builds, so the server was not started. ` +
+      `Fix: cd "${source}" && ./setup (rebuilds and refreshes every runtime root). ${BROWSE_VERSION_SKEW_ANCHOR}`,
+    );
+  }
+  return script;
+}
+
+export const BROWSE_VERSION_SKEW_ANCHOR = 'https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md#browse-runtime-version-skew';
+
+/**
+ * Which server to start, resolved only when a server is actually started
+ * (#2439). Windows runs the Node bundle and never needs server.ts, which a
+ * minimal runtime root does not ship; resolving server.ts at module load made
+ * every command, even --help, fail there.
+ */
+export function resolveServerLaunch(
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+  metaDir: string = import.meta.dir,
+  execPath: string = process.execPath,
+): { runtime: 'node' | 'bun'; script: string } {
+  if (platform !== 'win32') return { runtime: 'bun', script: resolveServerScript(env, metaDir, execPath) };
+  // On Windows, hard-fail if server-node.mjs is missing — the Bun path is known broken.
+  const script = resolveNodeServerScript(metaDir, execPath);
+  if (!script) throw new Error('server-node.mjs not found. Run `bun run build` to generate the Windows server bundle.');
+  return { runtime: 'node', script };
 }
 
 interface ServerState {
@@ -125,16 +192,28 @@ interface ServerState {
   serverPath: string;
   binaryVersion?: string;
   mode?: 'launched' | 'headed';
-  /** Hash of (proxyUrl + headed flag), used by D2 daemon-mismatch check. */
+  /** Hash of (proxyUrl + headed flag + NO_PROXY rules), used by D2 daemon-mismatch check. */
   configHash?: string;
+  /** #915: the daemon's redacted proxy, its source and its Chromium bypass rules. */
+  proxy?: string;
+  proxySource?: string;
+  proxyBypass?: string;
+  /** #3440: started with BROWSE_PROXY_URL=direct where that bypasses the system proxy settings. */
+  proxyDirect?: boolean;
+  /** #4812: started in public-only mode. */
+  publicOnly?: boolean;
   /** Xvfb child PID for cleanup on disconnect. */
   xvfbPid?: number;
-  xvfbStartTime?: number;
+  xvfbStartTime?: string;
   xvfbDisplay?: string;
+  /** Launched-Chromium identity for post-stop reaping (#2709). */
+  chromiumPid?: number;
+  chromiumStartTime?: string;
 }
 
 // ─── State File ────────────────────────────────────────────────
 function readState(): ServerState | null {
+  assertTrustedRelocatedStateFile(config);
   try {
     const data = fs.readFileSync(config.stateFile, 'utf-8');
     return JSON.parse(data);
@@ -145,37 +224,48 @@ function readState(): ServerState | null {
 
 // isProcessAlive is imported from ./error-handling
 
-/**
- * HTTP health check — definitive proof the server is alive and responsive.
- * Used in all polling loops instead of isProcessAlive() (which is slow on Windows).
- */
-export async function isServerHealthy(port: number, timeoutMs = 2000): Promise<boolean> {
-  try {
-    const resp = await fetch(`http://127.0.0.1:${port}/health`, {
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!resp.ok) return false;
-    const health = await resp.json() as any;
-    return health.status === 'healthy';
-  } catch {
-    return false;
-  }
-}
+/** Client timeout for one GET /health. Must stay above the daemon's active-tab
+ * probe (TAB_PROBE_TIMEOUT_MS in browser-manager.ts): when the two were equal,
+ * the CLI aborted just before a busy tab's reply arrived and could not tell a
+ * busy tab from a hung daemon (#3247). */
+export const HEALTH_REQUEST_TIMEOUT_MS = 2000;
 
-/** Best-effort tab count via GET /health (no auth, bounded). Returns null
- * when the daemon doesn't answer in time or predates the `tabs` field —
- * callers degrade to a countless phrasing, never block on this. */
-async function fetchDaemonTabCount(port: number, timeoutMs = 2000): Promise<number | null> {
+/** GET /health (no auth, bounded). Null when the daemon doesn't answer in
+ * time or the reply is not a 200. */
+async function fetchDaemonHealth(port: number, timeoutMs = HEALTH_REQUEST_TIMEOUT_MS): Promise<Record<string, unknown> | null> {
   try {
     const resp = await fetch(`http://127.0.0.1:${port}/health`, {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!resp.ok) return null;
-    const health = await resp.json() as any;
-    return typeof health.tabs === 'number' ? health.tabs : null;
+    return await resp.json() as Record<string, unknown>;
   } catch {
     return null;
   }
+}
+
+/**
+ * HTTP health check — definitive proof the server is alive and responsive.
+ * Used in all polling loops instead of isProcessAlive() (which is slow on Windows).
+ * `status` is daemon liveness only; a busy active tab does not fail it (#3247).
+ */
+export async function isServerHealthy(port: number, timeoutMs = HEALTH_REQUEST_TIMEOUT_MS): Promise<boolean> {
+  return (await fetchDaemonHealth(port, timeoutMs))?.status === 'healthy';
+}
+
+/** Best-effort tab count via GET /health. Returns null when the daemon
+ * doesn't answer in time or predates the `tabs` field — callers degrade to a
+ * countless phrasing, never block on this. */
+async function fetchDaemonTabCount(port: number): Promise<number | null> {
+  const tabs = (await fetchDaemonHealth(port))?.tabs;
+  return typeof tabs === 'number' ? tabs : null;
+}
+
+/** The active tab's id when /health reports its main thread as not
+ * responding (#3247), else null — including daemons that predate the field. */
+async function fetchBusyActiveTab(port: number): Promise<number | null> {
+  const activeTab = (await fetchDaemonHealth(port))?.activeTab as { id?: unknown; responsive?: unknown } | null | undefined;
+  return activeTab?.responsive === false && typeof activeTab.id === 'number' ? activeTab.id : null;
 }
 
 // ─── Process Management ─────────────────────────────────────────
@@ -257,9 +347,12 @@ function cleanupLegacyState(): void {
 }
 
 // ─── Chromium profile lock helpers (#1781) ─────────────────────
-/** Profile dir used by headed/connect Chromium sessions. */
+/** Profile dir used by headed/connect Chromium sessions. Must resolve exactly
+ * as browser-manager does (config.resolveChromiumProfile), or the lock cleanup
+ * and orphan kill below target a different profile than the one being launched
+ * and evict an unrelated browser. */
 function chromiumProfileDir(): string {
-  return path.join(process.env.HOME || '/tmp', '.gstack', 'chromium-profile');
+  return resolveChromiumProfile();
 }
 
 /** Remove Chromium SingletonLock/Socket/Cookie so a relaunch can acquire the
@@ -270,23 +363,55 @@ function cleanChromiumProfileLocks(profileDir: string = chromiumProfileDir()): v
   }
 }
 
-/** Kill an orphaned Chromium that still holds the profile's SingletonLock. The
- * lock symlink target is "hostname-PID"; killing that PID tears down its
- * renderer tree so the next launch starts clean. No-op when absent/stale. */
+/** Kill an orphaned Chromium that still holds the profile's SingletonLock so
+ * the next launch starts clean (#1781). Only a Chromium on this host that uses
+ * this profile and whose daemon is gone is killed; a profile held by a live
+ * process is never killed — browse stops and names the holder (D5, #2492). */
 async function killOrphanChromium(profileDir: string = chromiumProfileDir()): Promise<void> {
-  try {
-    const lockTarget = fs.readlinkSync(path.join(profileDir, 'SingletonLock')); // "hostname-12345"
-    const orphanPid = parseInt(lockTarget.split('-').pop() || '', 10);
-    if (orphanPid && isProcessAlive(orphanPid)) {
-      safeKill(orphanPid, 'SIGTERM');
-      await new Promise(r => setTimeout(r, 1000));
-      if (isProcessAlive(orphanPid)) {
-        safeKill(orphanPid, 'SIGKILL');
-        await new Promise(r => setTimeout(r, 500));
-      }
+  const owner = profileOwner(profileDir);
+  if (owner.state === 'free') return;
+  if (owner.state === 'live') {
+    throw new Error(`Headed Chromium profile ${profileDir} is ${owner.detail}. Close that browser first, or set CHROMIUM_PROFILE to a different directory.`);
+  }
+  safeKill(owner.pid, 'SIGTERM');
+  await new Promise(r => setTimeout(r, 1000));
+  if (isProcessAlive(owner.pid)) {
+    safeKill(owner.pid, 'SIGKILL');
+    await new Promise(r => setTimeout(r, 500));
+  }
+}
+
+/**
+ * Reap the launched Chromium recorded in the state file (#2709). The headless
+ * launch has no userDataDir, so it never writes the SingletonLock that
+ * killOrphanChromium walks — `browse stop` reported success while the
+ * orphaned GPU process kept spinning (~800% CPU on macOS 26). Identity is
+ * verified TWO ways before any signal — start time matches the recorded
+ * value AND the executable looks like Chromium — so a recycled PID (even one
+ * now running a different, legitimate Chromium) is never killed.
+ */
+export async function reapRecordedChromium(state: {
+  chromiumPid?: number;
+  chromiumStartTime?: string;
+}): Promise<void> {
+  const pid = state.chromiumPid;
+  if (!pid || !isProcessAlive(pid)) return;
+  if (!state.chromiumStartTime || readPidStartTime(pid) !== state.chromiumStartTime) return;
+  const cmd = readPidCmdline(pid).toLowerCase();
+  if (!/chrom|headless_shell/.test(cmd)) return;
+  safeKill(pid, 'SIGTERM');
+  // Poll instead of a fixed sleep: the common case (daemon's own close is
+  // finishing concurrently) exits in ~100-200ms instead of always paying 1s.
+  const deadline = Date.now() + 1000;
+  while (Date.now() < deadline && isProcessAlive(pid)) {
+    await new Promise(r => setTimeout(r, 100));
+  }
+  if (isProcessAlive(pid)) {
+    safeKill(pid, 'SIGKILL');
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline && isProcessAlive(pid)) {
+      await new Promise(r => setTimeout(r, 50));
     }
-  } catch (err: any) {
-    if (err?.code !== 'ENOENT' && err?.code !== 'EINVAL') throw err;
   }
 }
 
@@ -319,7 +444,7 @@ async function probeHealthWithBackoff(
     await Bun.sleep(intervalMs);
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) return false;
-    if (await isServerHealthy(port, Math.min(2000, remainingMs))) return true;
+    if (await isServerHealthy(port, Math.min(HEALTH_REQUEST_TIMEOUT_MS, remainingMs))) return true;
   }
 }
 
@@ -369,21 +494,176 @@ function reportDaemonBusyAndExit(pid: number): never {
 }
 
 /**
- * Build the env for an auto-restart after a crash. headed/proxy/configHash are
+ * #915 refusal for a daemon whose proxy differs from this session's when
+ * either side came from the environment: names the variable, the two
+ * settings and the remedies. Null leaves the --proxy/--headed refusals as they
+ * were (a headed difference always uses those). The BROWSE_PROXY_URL=direct
+ * remedy is offered only where it matches a proxy-less daemon's hash: on
+ * Linux, or when that daemon was started with it (#3440); elsewhere following
+ * it would be refused again.
+ */
+export function proxyMismatchLines(flags: GlobalFlags, state: ServerState, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string[] | null {
+  if ((state.mode === 'headed') !== flags.headed) return null;
+  const fromEnv = (source?: string | null) => !!source && source !== '--proxy';
+  const optedOut = env.BROWSE_PROXY_URL === 'direct' && !flags.proxyUrl;
+  if (!fromEnv(flags.proxySource) && !fromEnv(state.proxySource) && !flags.proxyWarning && !optedOut && !state.proxyDirect) return null;
+  const describe = (proxy: string | undefined, source: string | null | undefined, bypass: string | null | undefined) =>
+    proxy ? `proxy ${proxy} from ${source ?? 'an older browse'}${bypass ? `, bypassing ${bypass}` : ''}` : 'no proxy';
+  const daemon = describe(state.proxy, state.proxySource, state.proxyBypass) + (state.proxyDirect ? ' (BROWSE_PROXY_URL=direct)' : '');
+  const session = flags.proxyUrl
+    ? describe(flags.redactedProxyUrl, flags.proxySource, flags.proxyBypass)
+    : `no proxy${optedOut ? ' (BROWSE_PROXY_URL=direct)' : flags.proxyWarning ? ' (a proxy variable did not parse)' : ''}`;
+  const sameProxy = !!state.proxy && state.proxy === (flags.proxyUrl ? flags.redactedProxyUrl : undefined);
+  const variable = sameProxy ? 'NO_PROXY' : fromEnv(flags.proxySource) ? flags.proxySource : state.proxySource ?? 'BROWSE_PROXY_URL';
+  const remedies = [`run 'browse stop' to restart the daemon with this session's proxy settings`];
+  if (state.proxy) remedies.push(`or run this session with the daemon's ${variable} so the settings match`);
+  else if (flags.explicitDirect && !state.proxyDirect) remedies.push(`or unset BROWSE_PROXY_URL to use the running daemon with the system proxy settings`);
+  else if (state.proxyDirect || platform === 'linux') remedies.push(`or set BROWSE_PROXY_URL=direct to use the running daemon without a proxy`);
+  else remedies.push(`or unset ${variable} to use the running daemon with the system proxy settings`);
+  return [
+    `the running browse daemon was started with different proxy settings (${variable} differs), so it was not reused.`,
+    `  daemon:  ${daemon}`,
+    `  session: ${session}`,
+    `fix: ${remedies.join(', ')}.`,
+    `see ${PROXY_TROUBLESHOOTING}`,
+  ];
+}
+
+/**
+ * The server env for this invocation's resolved proxy (#915); empty when
+ * direct, except BROWSE_PROXY_URL=direct where that bypasses the system proxy
+ * settings (#3440), so a daemon start or auto-restart carries the opt-out the
+ * session's hash was computed from. The resolved URL already carries any
+ * BROWSE_PROXY_USER/PASS, so those are blanked for the daemon, which inherits
+ * this environment and would otherwise see the creds twice (#3457).
+ */
+function proxyServerEnv(flags: Partial<Pick<GlobalFlags, 'proxyUrl' | 'proxySource' | 'proxyBypass' | 'explicitDirect' | 'publicOnly' | 'trustedUpstream'>> | null | undefined): Record<string, string> {
+  const publicOnly = flags?.publicOnly ? { BROWSE_PUBLIC_ONLY: '1', ...(flags.trustedUpstream ? { BROWSE_PUBLIC_ONLY_UPSTREAM: 'trusted' } : {}) } : {};
+  if (!flags?.proxyUrl) return { ...(flags?.explicitDirect ? { BROWSE_PROXY_URL: 'direct' } : {}), ...publicOnly };
+  return {
+    ...publicOnly,
+    BROWSE_PROXY_URL: flags.proxyUrl,
+    BROWSE_PROXY_USER: '',
+    BROWSE_PROXY_PASS: '',
+    ...(flags.proxySource ? { BROWSE_PROXY_SOURCE: flags.proxySource } : {}),
+    ...(flags.proxyBypass ? { BROWSE_PROXY_BYPASS: flags.proxyBypass } : {}),
+  };
+}
+
+/**
+ * Build the env for an auto-restart after a crash. headed and configHash are
  * reapplied from THIS invocation OR the persisted server state, so a restart
  * triggered by a plain command (goto/status, no --headed flag) never silently
- * downgrades a headed session to headless (#1781). Pure + exported for tests.
+ * downgrades a headed session to headless (#1781). The proxy settings,
+ * including the explicit direct opt-out, come only from this invocation's
+ * flags, which the config-hash gate already matched against that daemon.
+ * Pure + exported for tests.
  */
 export function buildRestartEnv(
   globalFlags: GlobalFlags | null | undefined,
   oldState: ServerState | null,
 ): Record<string, string> {
-  const env: Record<string, string> = {};
-  if (globalFlags?.proxyUrl) env.BROWSE_PROXY_URL = globalFlags.proxyUrl;
+  const env: Record<string, string> = proxyServerEnv(globalFlags);
   if (globalFlags?.headed || oldState?.mode === 'headed') env.BROWSE_HEADED = '1';
   const configHash = globalFlags?.configHash || oldState?.configHash;
   if (configHash) env.BROWSE_CONFIG_HASH = configHash;
   return env;
+}
+
+/**
+ * Build the env for the headed `$B connect` server. Used by the initial
+ * connect and by the opt-in supervisor's respawn, so a respawned server keeps
+ * the same port, watchdog setting, proxy and config hash. Pure + exported for tests.
+ */
+export function buildHeadedServerEnv(
+  globalFlags: Pick<GlobalFlags, 'proxyUrl' | 'configHash' | 'explicitDirect'> & Partial<Pick<GlobalFlags, 'proxySource' | 'proxyBypass' | 'publicOnly' | 'trustedUpstream'>>,
+): Record<string, string> {
+  return {
+    BROWSE_HEADED: '1',
+    // Use a well-known port so the Chrome extension auto-connects.
+    BROWSE_PORT: '34567',
+    // Disable parent-process watchdog: the user controls the headed browser
+    // window lifecycle. The CLI exits immediately after connect, so watching
+    // it would kill the server ~15s later. Cleanup happens via browser
+    // disconnect event or $B disconnect.
+    BROWSE_PARENT_PID: '0',
+    // Apply --proxy from this invocation if present. Without this,
+    // `browse --proxy <url> connect` would launch headed Chromium
+    // bypassing the SOCKS bridge entirely.
+    ...proxyServerEnv(globalFlags),
+    ...(globalFlags.configHash ? { BROWSE_CONFIG_HASH: globalFlags.configHash } : {}),
+  };
+}
+
+export const SUPERVISOR_GUARD_WINDOW_MS = 5 * 60_000;
+export const SUPERVISOR_GUARD_MAX = 5;
+
+export interface HeadedSupervisorDeps {
+  env: Record<string, string>;
+  tickMs: number;
+  backoffMs: number[];
+  daemonLog: string;
+  readState: () => { pid?: number } | null;
+  isProcessAlive: (pid: number) => boolean;
+  startServer: (env: Record<string, string>) => Promise<{ pid: number; port: number }>;
+  spawnTerminalAgent: (server: { pid: number; port: number }) => void;
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+  isExiting: () => boolean;
+  log: (line: string) => void;
+  warn: (line: string) => void;
+  error: (line: string) => void;
+}
+
+/**
+ * The opt-in `$B connect --supervise` loop: poll the server PID every tick and
+ * respawn it with the connect env when it dies. Five respawns inside the
+ * rolling five-minute window give up. Returns 'stopped' when a signal asked it
+ * to exit and 'gave_up' when the crash-loop guard tripped.
+ */
+export async function runHeadedSupervisor(deps: HeadedSupervisorDeps): Promise<'stopped' | 'gave_up'> {
+  const respawns: number[] = [];
+  while (!deps.isExiting()) {
+    await deps.sleep(deps.tickMs);
+    if (deps.isExiting()) break;
+    const state = deps.readState();
+    if (state?.pid && deps.isProcessAlive(state.pid)) continue;
+    // Server died. Prune rolling window and check guard.
+    const now = deps.now();
+    while (respawns.length && now - respawns[0] > SUPERVISOR_GUARD_WINDOW_MS) {
+      respawns.shift();
+    }
+    if (respawns.length >= SUPERVISOR_GUARD_MAX) {
+      deps.error(
+        `[browse] Supervisor: ${SUPERVISOR_GUARD_MAX} server crashes in ${SUPERVISOR_GUARD_WINDOW_MS / 1000}s, giving up. ` +
+          `Crash reasons: ${deps.daemonLog}. Relaunch: $B connect --supervise`,
+      );
+      return 'gave_up';
+    }
+    const attempt = respawns.length;
+    respawns.push(now);
+    const backoff = deps.backoffMs[Math.min(attempt, deps.backoffMs.length - 1)] ?? 30_000;
+    deps.warn(`[browse] Supervisor: server PID gone — respawning in ${backoff}ms (attempt ${attempt + 1}/${SUPERVISOR_GUARD_MAX})...`);
+    await deps.sleep(backoff);
+    if (deps.isExiting()) break;
+    let respawned: { pid: number; port: number };
+    try {
+      respawned = await deps.startServer(deps.env);
+    } catch (err: any) {
+      // Let the next tick try again — the crash-loop guard already
+      // bounded the retries via the rolling window.
+      deps.error(`[browse] Supervisor: server respawn failed: ${err?.message || err}. Daemon log: ${deps.daemonLog}`);
+      continue;
+    }
+    deps.log(`[browse] Supervisor: server respawned (PID ${respawned.pid}, port ${respawned.port}).`);
+    // Re-spawn the terminal-agent too; same env wiring as the initial connect.
+    try {
+      deps.spawnTerminalAgent(respawned);
+    } catch (err: any) {
+      deps.warn(`[browse] Supervisor: terminal-agent respawn failed: ${err?.message || err}`);
+    }
+  }
+  return 'stopped';
 }
 
 /** macOS only: pull the headed Chromium window to the user's current Space.
@@ -458,12 +738,20 @@ function openDaemonLogSink(): number | 'ignore' {
 }
 
 async function startServer(extraEnv?: Record<string, string>): Promise<ServerState> {
+  const server = resolveServerLaunch();
   ensureStateDir(config);
 
   // Bound the append-mode daemon log before the new daemon starts writing.
   rotateDaemonLogIfOversized();
 
-  // Clean up stale state file and error log
+  // Clean up stale state file and error log. Reap the previous daemon's
+  // recorded headless Chromium first — the state file is the only carrier of
+  // its identity, and the lock-less headless child is invisible to
+  // killOrphanChromium below (#2709). Identity-gated, so safe when stale.
+  {
+    const staleState = readState();
+    if (staleState) await reapRecordedChromium(staleState);
+  }
   safeUnlink(config.stateFile);
   safeUnlink(path.join(config.stateDir, 'browse-startup-error.log'));
 
@@ -471,8 +759,11 @@ async function startServer(extraEnv?: Record<string, string>): Promise<ServerSta
   // holding it) before launch, so an auto-restart after an abrupt kill isn't
   // blocked by the previous Chromium's SingletonLock — the self-inflicted
   // crash-loop. Previously only the manual connect preamble did this.
-  await killOrphanChromium();
-  cleanChromiumProfileLocks();
+  if ((extraEnv?.BROWSE_HEADED ?? process.env.BROWSE_HEADED) === '1') {
+    ensureProjectProfile(chromiumProfileDir());
+    await killOrphanChromium();
+    cleanChromiumProfileLocks();
+  }
 
   // Allow the caller to opt out of the parent-process watchdog by setting
   // BROWSE_PARENT_PID=0 in the environment. Useful for CI, non-interactive
@@ -481,13 +772,15 @@ async function startServer(extraEnv?: Record<string, string>): Promise<ServerSta
   // Parse as int so stray whitespace ("0\n") still opts out — matches the
   // server's own parseInt at server.ts:760.
   const parentPid = parseInt(process.env.BROWSE_PARENT_PID || '', 10) === 0 ? '0' : String(process.pid);
+  let spawnedServer: { pid: number; startTime: string } | null = null;
 
-  if (IS_WINDOWS && NODE_SERVER_SCRIPT) {
+  if (server.runtime === 'node') {
     // Windows: Bun.spawn() + proc.unref() doesn't truly detach on Windows —
     // when the CLI exits, the server dies with it. Use Node's child_process.spawn
     // with { detached: true } instead, which is the gold standard for Windows
     // process independence. Credit: PR #191 by @fqueiro.
-    const extraEnvStr = JSON.stringify({ BROWSE_STATE_FILE: config.stateFile, BROWSE_PARENT_PID: parentPid, ...(extraEnv || {}) });
+    const forwardedProjectDir = path.resolve(config.stateDir) !== path.resolve(config.projectDir, '.gstack') ? config.projectDir : '';
+    const extraEnvStr = JSON.stringify({ BROWSE_STATE_FILE: config.stateFile, BROWSE_PROJECT_DIR: forwardedProjectDir, BROWSE_PARENT_PID: parentPid, ...(extraEnv || {}) });
     // The daemon's real process is spawned inside the launcher's own
     // `node -e` invocation, not in cli.ts's process — so the log file has
     // to be opened from inside the launcher string too; an fd opened here
@@ -498,7 +791,7 @@ async function startServer(extraEnv?: Record<string, string>): Promise<ServerSta
       `const{spawn}=require('child_process');` +
       `const fs=require('fs');` +
       `let logFd;try{logFd=fs.openSync(${daemonLogPathStr},'a');}catch(e){logFd='ignore';}` +
-      `spawn(process.execPath,[${JSON.stringify(NODE_SERVER_SCRIPT)}],` +
+      `spawn(process.execPath,[${JSON.stringify(server.script)}],` +
       `{detached:true,windowsHide:true,stdio:['ignore',logFd,logFd],env:Object.assign({},process.env,` +
       `${extraEnvStr})}).unref()`;
     Bun.spawnSync(['node', '-e', launcherCode], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
@@ -515,12 +808,14 @@ async function startServer(extraEnv?: Record<string, string>): Promise<ServerSta
     // (PPID=1, STAT=Ss) and survives the spawning shell's exit. Mirrors
     // the Windows path's rationale — same root cause, different OS API.
     const daemonLogFd = openDaemonLogSink();
-    nodeSpawn('bun', ['run', SERVER_SCRIPT], {
+    const child = nodeSpawn('bun', ['run', ...bunChildFlags(), server.script], {
       detached: true,
       windowsHide: true,
       stdio: ['ignore', daemonLogFd, daemonLogFd],
-      env: { ...process.env, BROWSE_STATE_FILE: config.stateFile, BROWSE_PARENT_PID: parentPid, ...extraEnv },
-    }).unref();
+      env: { ...process.env, BROWSE_STATE_FILE: config.stateFile, BROWSE_PROJECT_DIR: path.resolve(config.stateDir) !== path.resolve(config.projectDir, '.gstack') ? config.projectDir : '', BROWSE_PARENT_PID: parentPid, ...extraEnv },
+    });
+    child.unref();
+    if (child.pid) spawnedServer = { pid: child.pid, startTime: readPidStartTime(child.pid) };
   }
 
   // Wait for server to become healthy.
@@ -544,6 +839,17 @@ async function startServer(extraEnv?: Record<string, string>): Promise<ServerSta
   const lateState = readState();
   if (lateState && await isServerHealthy(lateState.port)) {
     return lateState;
+  }
+
+  if (spawnedServer?.startTime) {
+    const { pid, startTime } = spawnedServer;
+    const stillOurs = () => readPidStartTime(pid) === startTime && readPidCmdline(pid).split(/\s+/).includes(server.script);
+    if (stillOurs()) {
+      safeKill(pid, 'SIGTERM');
+      const deadline = Date.now() + 500;
+      while (Date.now() < deadline && stillOurs()) await Bun.sleep(50);
+      if (stillOurs()) safeKill(pid, 'SIGKILL');
+    }
   }
 
   // Server didn't start in time — check the on-disk startup error log.
@@ -626,8 +932,7 @@ export function acquireServerLock(
 async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
   const state = readState();
   const desiredHash = flags?.configHash;
-  const extraEnv: Record<string, string> = {};
-  if (flags?.proxyUrl) extraEnv.BROWSE_PROXY_URL = flags.proxyUrl;
+  const extraEnv: Record<string, string> = proxyServerEnv(flags);
   if (flags?.headed) extraEnv.BROWSE_HEADED = '1';
   if (desiredHash) extraEnv.BROWSE_CONFIG_HASH = desiredHash;
 
@@ -646,15 +951,27 @@ async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
     // hint. No silent restart — that would drop tab state, cookies, and
     // logged-in sessions without warning.
     if (desiredHash && state.configHash && state.configHash !== desiredHash) {
-      console.error(`[browse] existing daemon has different config (proxy/headed mismatch).`);
-      console.error(`[browse] run 'browse disconnect' first to apply --proxy/--headed.`);
+      refusePublicOnlyMismatch(state, flags);
+      const proxyLines = flags && proxyMismatchLines(flags, state);
+      if (proxyLines) {
+        for (const line of proxyLines) console.error(`[browse] ${line}`);
+      } else if (flags?.proxyUrl || flags?.headed) {
+        // #3030: a caller that passed no flags never asked to "apply" any.
+        console.error(`[browse] existing daemon has different config (proxy/headed mismatch).`);
+        console.error(`[browse] run 'browse disconnect' first to apply --proxy/--headed.`);
+      } else {
+        console.error(`[browse] a browse daemon for this project is running with --headed/--proxy (started by another session).`);
+        console.error(`[browse] pass the same flags to use it, or run 'browse disconnect' to start a plain one.`);
+        console.error(`[browse] why: BROWSER.md, "Daemon discipline": https://github.com/garrytan/gstack/blob/main/BROWSER.md#headed-mode--proxy--browser-native-downloads-v12800`);
+      }
       process.exit(1);
     }
     // Same path: existing daemon is plain (no flags) but caller passes
     // --proxy/--headed. Refuse for the same reason — apply explicitly via
     // disconnect+reconnect.
-    if (desiredHash && !state.configHash && (flags?.proxyUrl || flags?.headed)) {
-      console.error(`[browse] existing daemon was started without --proxy/--headed.`);
+    if (desiredHash && !state.configHash && (flags?.proxyUrl || flags?.headed || flags?.explicitDirect || flags?.publicOnly)) {
+      refusePublicOnlyMismatch(state, flags);
+      console.error(`[browse] existing daemon was started without --proxy/--headed${flags?.explicitDirect ? ' or BROWSE_PROXY_URL=direct' : ''}.`);
       console.error(`[browse] run 'browse disconnect' first to apply new flags.`);
       process.exit(1);
     }
@@ -710,7 +1027,10 @@ async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
     const start = Date.now();
     while (Date.now() - start < MAX_START_WAIT) {
       const freshState = readState();
-      if (freshState && await isServerHealthy(freshState.port)) return freshState;
+      if (freshState && await isServerHealthy(freshState.port)) {
+        if (desiredHash) refusePublicOnlyMismatch(freshState, flags);
+        return freshState;
+      }
       await Bun.sleep(200);
     }
     throw new Error('Timed out waiting for another instance to start the server');
@@ -720,6 +1040,7 @@ async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
     // Re-read state under lock in case another process just started the server
     const freshState = readState();
     if (freshState && await isServerHealthy(freshState.port)) {
+      if (desiredHash) refusePublicOnlyMismatch(freshState, flags);
       return freshState;
     }
 
@@ -727,12 +1048,18 @@ async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
     if (state && state.pid) {
       await killServer(state.pid);
     }
+    if (flags?.proxyWarning) console.error(`[browse] warning: ${flags.proxyWarning}`);
     if (flags?.redactedProxyUrl && flags.redactedProxyUrl !== '<no proxy>') {
-      console.error(`[browse] Starting server with proxy ${flags.redactedProxyUrl}${flags.headed ? ' (headed)' : ''}...`);
+      console.error(`[browse] Starting server with proxy ${flags.redactedProxyUrl} from ${flags.proxySource}${flags.headed ? ' (headed)' : ''}...`);
     } else if (flags?.headed) {
       console.error('[browse] Starting server in headed mode...');
     } else {
       console.error('[browse] Starting server...');
+    }
+    if (flags?.publicOnly) {
+      console.error(flags.trustedUpstream
+        ? `[browse] public-only: on, trusting the HTTP(S) proxy ${flags.redactedProxyUrl} to block private addresses for page traffic (BROWSE_PUBLIC_ONLY_UPSTREAM=trusted)`
+        : '[browse] public-only: on (loopback, private and other non-public addresses are refused)');
     }
     return await startServer(extraEnv);
   } finally {
@@ -762,16 +1089,115 @@ export function extractTabId(args: string[]): { tabId: number | undefined; args:
   return { tabId, args: stripped };
 }
 
+/** Did this fetch fail because its AbortSignal fired? Bun rejects an
+ * AbortSignal.timeout() fetch with TimeoutError, not AbortError — matching
+ * only AbortError left the timeout reports below unreachable. */
+export function isFetchTimeout(err: unknown): boolean {
+  const name = (err as { name?: unknown } | null)?.name;
+  return name === 'AbortError' || name === 'TimeoutError';
+}
+
+export type CommandTransportErrorKind = 'connection-refused' | 'uncertain-delivery' | 'other';
+
+/**
+ * Classify a fetch error from POST /command by whether the request could have
+ * reached the daemon.
+ *
+ * - 'connection-refused': TCP connect refused (ECONNREFUSED / ConnectionRefused) —
+ *   the daemon never accepted the socket, so restart + replay is safe.
+ * - 'uncertain-delivery': ECONNRESET, ConnectionClosed, EPIPE, or unclassified
+ *   `fetch failed` — the daemon may already have executed the command before the
+ *   reply was lost, so only strictly allowlisted idempotent reads may replay.
+ */
+export function classifyCommandTransportError(err: unknown): CommandTransportErrorKind {
+  const e = err as { code?: unknown; cause?: { code?: unknown }; message?: unknown } | null;
+  const code = typeof e?.code === 'string'
+    ? e.code
+    : (typeof e?.cause?.code === 'string' ? e.cause.code : '');
+  const message = typeof e?.message === 'string' ? e.message : '';
+  if (code === 'ECONNREFUSED' || code === 'ConnectionRefused') {
+    return 'connection-refused';
+  }
+  if (
+    code === 'ECONNRESET' ||
+    code === 'ConnectionClosed' ||
+    code === 'EPIPE' ||
+    code === 'UND_ERR_SOCKET' ||
+    message.includes('fetch failed')
+  ) {
+    return 'uncertain-delivery';
+  }
+  return 'other';
+}
+
+/**
+ * What to print when a command's reply did not arrive within `timeoutMs`.
+ * #1781: a timeout on a heavy page usually means busy, not dead, so a live
+ * daemon is never restarted here. #3247: when /health names the active tab
+ * as not responding, say which tab and the commands that leave it without
+ * losing the session.
+ */
+export async function commandTimeoutReport(state: { pid: number; port: number } | null, timeoutMs: number): Promise<string[]> {
+  const after = `[browse] Command timed out after ${timeoutMs / 1000}s`;
+  if (!state?.pid || !isProcessAlive(state.pid)) return [after];
+  const busyTab = await fetchBusyActiveTab(state.port);
+  if (busyTab === null) return [`${after} (server still alive — busy, not restarting). Retry, or raise load.`];
+  return [
+    `${after}: tab ${busyTab} is not responding (its main thread is busy).`,
+    `[browse] The daemon, its other tabs and cookies still work: switch with 'browse tab <id>', close this one with 'browse closetab ${busyTab}', or retry once the page settles.`,
+  ];
+}
+
 // ─── Command Dispatch ──────────────────────────────────────────
-async function sendCommand(state: ServerState, command: string, args: string[], retries = 0): Promise<void> {
-  // Precedence: CLI --tab-id flag > BROWSE_TAB env var.
+/**
+ * #4812: a command never runs on a daemon in the other public-only mode,
+ * whichever path found that daemon (first read, a concurrent start, a
+ * restart or an auth retry). stop clears configHash and is exempt.
+ */
+function refusePublicOnlyMismatch(state: ServerState, flags: Partial<Pick<GlobalFlags, 'publicOnly'>> | null | undefined): void {
+  if (!!state.publicOnly === !!flags?.publicOnly) return;
+  console.error(`[browse] the running browse daemon was started ${state.publicOnly ? 'in' : 'without'} public-only mode, so it was not reused.`);
+  console.error(`[browse] fix: run 'browse disconnect', then run this command again.`);
+  process.exit(1);
+}
+
+export async function sendCommand(state: ServerState, command: string, args: string[], retries = 0): Promise<void> {
+  if (_globalFlags?.configHash && command !== 'stop') refusePublicOnlyMismatch(state, _globalFlags);
+  // Precedence: CLI --tab-id flag > BROWSE_TAB env var > --session > BROWSE_SESSION > agent harness.
   // make-pdf always passes --tab-id; human users typically rely on BROWSE_TAB
   // or the active tab.
   const extracted = extractTabId(args);
-  args = extracted.args;
+  const sessionFlag = extractSession(extracted.args);
   const envTab = process.env.BROWSE_TAB;
   const tabId = extracted.tabId ?? (envTab ? parseInt(envTab, 10) : undefined);
-  const body = JSON.stringify({ command, args, ...(tabId !== undefined && !isNaN(tabId) ? { tabId } : {}) });
+  const hasTab = tabId !== undefined && !isNaN(tabId);
+  const { session, auto } = chooseSession({ hasTab, flag: sessionFlag.session, env: process.env, parentPid: process.ppid, lookup: systemProcLookup() });
+  const body = JSON.stringify({ command, args: sessionFlag.args, ...(hasTab ? { tabId } : {}), ...(session ? { session, ...(auto ? { sessionAuto: true } : {}) } : {}) });
+
+  // Dedicated strict non-replay path for run-code: exits BEFORE all generic
+  // 401 re-dispatch, decideDaemonRestart, and resend logic.
+  if (command === 'run-code') {
+    if (extracted.tabId === undefined) {
+      const envTabCheck = validateRunCodeBrowseTab(envTab, sessionFlag.args.includes('--json'));
+      if (!envTabCheck.ok) {
+        await writeStreamFlushed(process.stderr, envTabCheck.stderrText + '\n');
+        process.exit(envTabCheck.exitCode);
+      }
+    }
+    const outcome = await dispatchRunCodeRequest({
+      port: state.port,
+      token: state.token,
+      body,
+      args: sessionFlag.args,
+      tabId: hasTab ? tabId : undefined,
+    });
+    if (outcome.stdout) await writeStreamFlushed(process.stdout, outcome.stdout);
+    if (outcome.stderr) await writeStreamFlushed(process.stderr, outcome.stderr);
+    if (outcome.exitCode !== 0) process.exit(outcome.exitCode);
+    return;
+  }
+
+  const timeoutMs = command === 'cookie-import-browser' ? 90_000 : 30_000;
 
   try {
     const resp = await fetch(`http://127.0.0.1:${state.port}/command`, {
@@ -781,10 +1207,11 @@ async function sendCommand(state: ServerState, command: string, args: string[], 
         'Authorization': `Bearer ${state.token}`,
       },
       body,
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (resp.status === 401) {
+      if (command === 'cookie-import-browser') throw new Error('Cookie import authorization changed. Reopen the session and retry manually.');
       // Token mismatch — server may have restarted
       console.error('[browse] Auth failed — server may have restarted. Retrying...');
       const newState = readState();
@@ -801,29 +1228,30 @@ async function sendCommand(state: ServerState, command: string, args: string[], 
       if (!text.endsWith('\n')) process.stdout.write('\n');
     } else {
       // Try to parse as JSON error
+      let errCode: string | undefined;
       try {
         const err = JSON.parse(text);
+        errCode = err?.code;
         console.error(err.error || text);
         if (err.hint) console.error(err.hint);
       } catch {
         console.error(text);
       }
-      process.exit(1);
+      process.exit(exitCodeForRunCodeError(errCode));
     }
   } catch (err: any) {
-    if (err.name === 'AbortError') {
-      // #1781: a 30s timeout on a heavy page usually means busy, not dead.
-      // Don't kill a live server (that's what triggered the crash-loop) — report
-      // and exit so the user can retry rather than losing their (headed) window.
-      const ts = readState();
-      const alive = ts?.pid ? isProcessAlive(ts.pid) : false;
-      console.error(alive
-        ? '[browse] Command timed out after 30s (server still alive — busy, not restarting). Retry, or raise load.'
-        : '[browse] Command timed out after 30s');
+    const transportError = classifyCommandTransportError(err);
+    if (command === 'cookie-import-browser' && (isFetchTimeout(err) || transportError !== 'other')) {
+      throw new Error('Cookie import response was lost or timed out. It may have partially completed; inspect the destination before retrying manually. The command was not replayed.');
+    }
+    if (isFetchTimeout(err)) {
+      // Report and exit so the user can retry rather than losing their
+      // (headed) window — killing a live server triggered the crash-loop.
+      for (const line of await commandTimeoutReport(readState(), timeoutMs)) console.error(line);
       process.exit(1);
     }
     // Connection error — server may have crashed, OR may just be busy.
-    if (err.code === 'ECONNREFUSED' || err.code === 'ECONNRESET' || err.message?.includes('fetch failed')) {
+    if (transportError !== 'other') {
       const oldState = readState();
       // #1781/#2219 busy-vs-dead: a single-threaded daemon under beacon/
       // extension load (or with a timed-out navigation still churning) can
@@ -838,12 +1266,12 @@ async function sendCommand(state: ServerState, command: string, args: string[], 
         healthyAfterProbe,
         forceRestart: Boolean(_globalFlags?.forceRestart),
       });
-      if (action === 'retry-command') {
-        if (retries >= 1) throw new Error('[browse] Server unresponsive after retry — aborting');
-        console.error('[browse] Server was briefly unresponsive (busy); retrying command...');
-        return sendCommand(oldState!, command, args, retries + 1);
-      }
+      const canReplay = transportError === 'connection-refused' || isIdempotentRetry(command, sessionFlag.args);
+
       if (action === 'report-busy') {
+        if (!canReplay) {
+          console.error(`[browse] Connection lost after sending '${command}' — outcome unknown; the command may already have run. Inspect page state before retrying (not replayed).`);
+        }
         reportDaemonBusyAndExit(oldState!.pid);
       }
       // #2254: `stop` against a daemon that died mid-flight is SUCCESS — the
@@ -854,7 +1282,19 @@ async function sendCommand(state: ServerState, command: string, args: string[], 
         console.log('Daemon already stopped (cleaned stale state).');
         process.exit(0);
       }
-      // 'restart-dead' or explicit 'force-restart' → restart.
+      // Guard EVERY replay after uncertain delivery (ECONNRESET / unclassified
+      // fetch failed) before retry, restart, or resend — even under --force-restart.
+      if (!canReplay) {
+        throw new Error(
+          `Connection lost after sending '${command}' — outcome unknown; the command may already have run. Inspect page state before retrying (not replayed).`,
+        );
+      }
+      if (action === 'retry-command') {
+        if (retries >= 1) throw new Error('[browse] Server unresponsive after retry — aborting');
+        console.error('[browse] Server was briefly unresponsive (busy); retrying command...');
+        return sendCommand(oldState!, command, args, retries + 1);
+      }
+      // 'restart-dead' or explicit 'force-restart' → restart and replay.
       if (retries >= 1) throw new Error('[browse] Server crashed twice in a row — aborting');
       if (action === 'force-restart') {
         console.error('[browse] --force-restart: killing live daemon and restarting (tabs/cookies/logins will be lost)...');
@@ -996,7 +1436,7 @@ COMMAND REFERENCE:
   Navigate:    {"command": "goto", "args": ["URL"], "tabId": N}
   Snapshot:    {"command": "snapshot", "args": ["-i"], "tabId": N}
   Full text:   {"command": "text", "args": [], "tabId": N}
-  Screenshot:  {"command": "screenshot", "args": ["/tmp/s.png"], "tabId": N}
+  Screenshot:  {"command": "screenshot", "args": ["--base64"], "tabId": N}
   Click:       {"command": "click", "args": ["@e3"], "tabId": N}
   Fill form:   {"command": "fill", "args": ["@e5", "value"], "tabId": N}
   Go back:     {"command": "back", "args": [], "tabId": N}
@@ -1027,13 +1467,25 @@ function hasFlag(args: string[], flag: string): boolean {
 }
 
 export interface GlobalFlags {
-  /** Cleaned argv with --proxy/--headed stripped out. */
+  /** Cleaned argv with --proxy/--headed stripped out and a leading --session moved right after the command. */
   args: string[];
-  /** Resolved BROWSE_PROXY_URL (with creds embedded) or null. */
+  /** Resolved proxy URL (with creds embedded) or null for direct. */
   proxyUrl: string | null;
+  /** '--proxy' or the env var proxyUrl came from (#915); null when direct. */
+  proxySource: string | null;
+  /** Chromium bypass rules (NO_PROXY plus loopback); null when direct. */
+  proxyBypass: string | null;
+  /** Why a standard proxy variable was ignored, printed when a server starts. */
+  proxyWarning: string | null;
+  /** BROWSE_PROXY_URL=direct on a platform where it bypasses the system proxy settings (#3440). */
+  explicitDirect: boolean;
   /** Whether --headed was passed. */
   headed: boolean;
-  /** Hash of (proxy + headed) for daemon-mismatch check. */
+  /** Public-only mode (#4812): --public-only or BROWSE_PUBLIC_ONLY. */
+  publicOnly: boolean;
+  /** BROWSE_PUBLIC_ONLY_UPSTREAM=trusted with public-only on. */
+  trustedUpstream: boolean;
+  /** Hash of (proxy + headed + explicit direct) for daemon-mismatch check. */
   configHash: string;
   /** Redacted form of proxyUrl, safe for logs. */
   redactedProxyUrl: string;
@@ -1049,15 +1501,21 @@ export interface GlobalFlags {
  *
  * Exported for unit tests.
  */
-export function extractGlobalFlags(rawArgs: string[], env: NodeJS.ProcessEnv): GlobalFlags {
+export function extractGlobalFlags(rawArgs: string[], env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): GlobalFlags {
   const out: string[] = [];
   let proxyUrl: string | null = null;
   let headed = false;
+  let publicOnlyFlag = false;
   let forceRestart = false;
+  const leadingSession: string[] = [];
 
   for (let i = 0; i < rawArgs.length; i++) {
     const arg = rawArgs[i];
     if (arg === '--force-restart') { forceRestart = true; continue; }
+    if (arg === '--session' && out.length === 0 && rawArgs[i + 1] !== undefined) {
+      leadingSession.push(arg, rawArgs[++i]);
+      continue;
+    }
     if (arg === '--proxy') {
       const value = rawArgs[i + 1];
       if (!value) {
@@ -1075,31 +1533,39 @@ export function extractGlobalFlags(rawArgs: string[], env: NodeJS.ProcessEnv): G
       continue;
     }
     if (arg === '--headed') { headed = true; continue; }
+    if (arg === '--public-only') { publicOnlyFlag = true; continue; }
     out.push(arg);
   }
+  out.splice(1, 0, ...leadingSession);
 
-  // Compose the canonical proxyUrl with creds resolved from argv+env.
-  let canonicalProxyUrl: string | null = null;
-  if (proxyUrl) {
-    const parsed = parseProxyConfig({
-      proxyUrl,
-      envUser: env.BROWSE_PROXY_USER,
-      envPass: env.BROWSE_PROXY_PASS,
-    });
-    // Re-encode with resolved creds embedded (server reads BROWSE_PROXY_URL
-    // from env — env passes to child process safely without ps-aux exposure).
-    const rebuilt = new URL(proxyUrl);
-    rebuilt.username = parsed.userId ? encodeURIComponent(parsed.userId) : '';
-    rebuilt.password = parsed.password ? encodeURIComponent(parsed.password) : '';
-    canonicalProxyUrl = rebuilt.toString();
+  // Resolve --proxy, BROWSE_PROXY_URL or the standard proxy variables, with
+  // creds embedded (server reads BROWSE_PROXY_URL from env, which passes to
+  // the child without ps-aux exposure).
+  const publicOnly = publicOnlyFromEnv(env, publicOnlyFlag);
+  const proxy = resolveProxy(proxyUrl, env, publicOnly.on);
+  const direct = !proxy.url && explicitDirect(env, platform);
+  if (publicOnly.on && headed) {
+    throw new PublicOnlyConfigError('drop --headed, or run without --public-only and BROWSE_PUBLIC_ONLY', '--public-only cannot be combined with --headed yet');
+  }
+  if (publicOnly.on && proxy.url && /^https?:/.test(proxy.url) && !publicOnly.trustedUpstream) {
+    throw new PublicOnlyConfigError(
+      `use a socks5:// proxy, unset ${proxy.source}, or set BROWSE_PUBLIC_ONLY_UPSTREAM=trusted if that proxy blocks private addresses itself`,
+      `public-only mode cannot guard page traffic through the HTTP(S) proxy from ${proxy.source}`,
+    );
   }
 
   return {
     args: out,
-    proxyUrl: canonicalProxyUrl,
+    proxyUrl: proxy.url,
+    proxySource: proxy.source,
+    proxyBypass: proxy.bypass,
+    proxyWarning: proxy.warning,
+    explicitDirect: direct,
     headed,
-    configHash: computeConfigHash({ proxyUrl: canonicalProxyUrl, headed }),
-    redactedProxyUrl: redactProxyUrl(canonicalProxyUrl),
+    publicOnly: publicOnly.on,
+    trustedUpstream: publicOnly.trustedUpstream,
+    configHash: computeConfigHash({ proxyUrl: proxy.url, headed, noProxyRules: proxy.noProxyRules, explicitDirect: direct, publicOnly: publicOnly.on, trustedUpstream: publicOnly.trustedUpstream }),
+    redactedProxyUrl: redactProxyUrl(proxy.url),
     forceRestart,
   };
 }
@@ -1443,7 +1909,54 @@ async function handlePairAgent(state: ServerState, args: string[]): Promise<void
 }
 
 // ─── Main ──────────────────────────────────────────────────────
+/**
+ * #494: the CLI talks to its daemon over loopback, but Bun's fetch sends those
+ * calls through HTTP(S)_PROXY, so the daemon never looks healthy behind a
+ * corporate proxy. Append the loopback names to the user's NO_PROXY (never
+ * replace it). Bun reads NO_PROXY when the first fetch runs, so this must run
+ * before any fetch. The daemon inherits the same value.
+ */
+export const CHAIN_NO_FLOW_ANCHOR = 'https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md#browse-chain-no-flow';
+
+/**
+ * The flow `browse chain` runs when it has no arguments: stdin, read only when
+ * it is not a terminal. A terminal, empty input or a read error (EAGAIN, EOF)
+ * is a usage error.
+ */
+export function readChainFlow(isTTY: boolean, readStdin: () => string): { ok: true; flow: string } | { ok: false; error: string } {
+  let cause = 'stdin is a terminal';
+  if (!isTTY) {
+    try {
+      const flow = readStdin().trim();
+      if (flow) return { ok: true, flow };
+      cause = 'stdin was empty';
+    } catch (err: any) {
+      cause = `stdin could not be read (${err?.code ?? err?.message ?? String(err)})`;
+    }
+  }
+  return {
+    ok: false,
+    error: `[browse] chain: no flow to run (${cause}).\n` +
+      'Usage: echo \'[["goto","url"],["text"]]\' | browse chain\n' +
+      '   or: browse chain \'goto url | click @e5 | snapshot -ic\'\n' +
+      CHAIN_NO_FLOW_ANCHOR,
+  };
+}
+
+export function withLoopbackNoProxy(env: Record<string, string | undefined>): string {
+  const entries = (env.NO_PROXY ?? env.no_proxy ?? '').split(',').map(e => e.trim()).filter(Boolean);
+  for (const host of ['127.0.0.1', 'localhost', '::1']) if (!entries.includes(host)) entries.push(host);
+  return entries.join(',');
+}
+
 async function main() {
+  // setup's and gstack-doctor's launch probe: proves the binary starts, with no
+  // server, flags or network (Smart App Control detection, #2595).
+  if (process.argv[2] === '--version') {
+    console.log(readVersionHash() ?? 'unknown');
+    process.exit(0);
+  }
+  process.env.NO_PROXY = process.env.no_proxy = withLoopbackNoProxy(process.env);
   const rawArgs = process.argv.slice(2);
 
   // ─── Global flags (--proxy, --headed) ───────────────────────
@@ -1456,7 +1969,7 @@ async function main() {
     if (err instanceof ProxyConfigError) {
       console.error(`[browse] error: ${err.message}`);
       console.error(`[browse] hint: ${err.hint}`);
-      process.exit(1);
+      process.exit(err instanceof PublicOnlyConfigError ? 2 : 1);
     }
     throw err;
   }
@@ -1471,26 +1984,35 @@ Usage: browse <command> [args...]
 Navigation:     goto <url> | back | forward | reload | url
 Content:        text | html [sel] | links | forms | accessibility
 Interaction:    click <sel> | fill <sel> <val> | select <sel> <val>
-                hover <sel> | type <text> | press <key>
-                scroll [sel] | wait <sel|--networkidle|--load> | viewport <WxH>
+                hover <sel> | type [--selector <sel>] <text> | press <key>
+                scroll [sel] | wait <sel|--networkidle|--load> | viewport <WxH|auto>
                 upload <sel> <file1> [file2...]
                 cookie-import <json-file>
-                cookie-import-browser [browser] [--domain <d>]
+                cookie-import-browser [browser] [--domain <d> | --all] [--profile <p>] [--clear-storage] [--verify-auth]
 Inspection:     js <expr> | eval <file> | css <sel> <prop> | attrs <sel>
                 console [--clear|--errors] | network [--clear] | dialog [--clear]
                 cookies | storage [set <k> <v>] | perf
                 is <prop> <sel> (visible|hidden|enabled|disabled|checked|editable|focused)
 Visual:         screenshot [--viewport] [--clip x,y,w,h] [@ref|sel] [path]
                 pdf [path] | responsive [prefix]
+Touch:          device ["<phone>" [--landscape] | off | --list]  (this tab only)
+                tap <@ref|sel|x y> [--hold <ms>] | pinch <@ref|sel|x y> <scale>
+                swipe <@ref|sel|x y> <up|down|left|right> [--distance <px>] [--ms <n>]
+                touch [down|move <finger 0-9> <x> <y> | up <finger> | cancel]
 Snapshot:       snapshot [-i] [-c] [-d N] [-s sel] [-D] [-a] [-o path] [-C]
                 -D/--diff: diff against previous snapshot
                 -a/--annotate: annotated screenshot with ref labels
                 -C/--cursor-interactive: find non-ARIA clickable elements
 Compare:        diff <url1> <url2>
 Multi-step:     chain (reads JSON from stdin)
+                run-code [--timeout <ms>] [--out <dir>] [--json] [--file <path> | - | <js>]
 Tabs:           tabs | tab <id> | newtab [url] | closetab [id]
+                --session <name> | BROWSE_SESSION=<name>: this caller's own tab
+                (agents get one per agent process, not on Windows;
+                BROWSE_SESSION= turns it off)
 Server:         status | cookie <n>=<v> | header <n>:<v>
                 useragent <str> | stop | restart
+                profiles [list] | profiles prune [--days N]  (per-project headed profiles)
                 tunnel revoke <name> | tunnel agents  (paired-agent tokens)
                 --force-restart: replace a live-but-busy daemon (any command;
                 LOSES tabs/cookies/logins — never done automatically)
@@ -1508,10 +2030,17 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
   const command = args[0];
   const commandArgs = args.slice(1);
 
+  if (command === 'profiles') process.exit(runProfilesCommand(commandArgs));
+
   // ─── Headed Connect (pre-server command) ────────────────────
   // connect must be handled BEFORE ensureServer() because it needs
   // to restart the server in headed mode with the Chrome extension.
   if (command === 'connect') {
+    if (globalFlags.publicOnly) {
+      console.error('[browse] error: public-only mode cannot drive the headed browser (connect) yet');
+      console.error('[browse] hint: run connect without --public-only and BROWSE_PUBLIC_ONLY, or use headless browse commands');
+      process.exit(2);
+    }
     // Check if already in headed mode and healthy
     const existingState = readState();
     if (existingState && existingState.mode === 'headed' && isProcessAlive(existingState.pid)) {
@@ -1559,31 +2088,24 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
     // Kill an orphaned Chromium still holding the profile lock (the Bun server
     // PID's Chromium child can outlive an abrupt kill/crash), then clear the
     // lock files so the launch is clean. Shared with the auto-restart path (#1781).
+    // Also reap the lock-less headless child recorded in the state file before
+    // deleting it — killOrphanChromium can't see it (#2709).
     await killOrphanChromium();
+    {
+      const staleState = readState();
+      if (staleState) await reapRecordedChromium(staleState);
+    }
     cleanChromiumProfileLocks();
 
     // Delete stale state file
     safeUnlinkQuiet(config.stateFile);
 
     console.log('Launching headed Chromium with extension + terminal agent...');
+    if (globalFlags.proxyWarning) console.error(`[browse] warning: ${globalFlags.proxyWarning}`);
+    if (globalFlags.proxyUrl) console.error(`[browse] Using proxy ${globalFlags.redactedProxyUrl} from ${globalFlags.proxySource}`);
     try {
       // Start server in headed mode with extension auto-loaded
-      // Use a well-known port so the Chrome extension auto-connects
-      const serverEnv: Record<string, string> = {
-        BROWSE_HEADED: '1',
-        BROWSE_PORT: '34567',
-        // Disable parent-process watchdog: the user controls the headed browser
-        // window lifecycle. The CLI exits immediately after connect, so watching
-        // it would kill the server ~15s later. Cleanup happens via browser
-        // disconnect event or $B disconnect.
-        BROWSE_PARENT_PID: '0',
-        // Apply --proxy from this invocation if present. Without this,
-        // `browse --proxy <url> connect` would launch headed Chromium
-        // bypassing the SOCKS bridge entirely.
-        ...(globalFlags.proxyUrl ? { BROWSE_PROXY_URL: globalFlags.proxyUrl } : {}),
-        ...(globalFlags.configHash ? { BROWSE_CONFIG_HASH: globalFlags.configHash } : {}),
-      };
-      const newState = await startServer(serverEnv);
+      const newState = await startServer(buildHeadedServerEnv(globalFlags));
 
       // Print connected status
       const resp = await fetch(`http://127.0.0.1:${newState.port}/command`, {
@@ -1612,6 +2134,7 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
         const newPid = spawnTerminalAgent({
           stateFile: config.stateFile,
           serverPort: newState.port,
+          ownerPid: newState.pid,
           cwd: config.projectDir,
         });
         if (newPid) {
@@ -1664,57 +2187,31 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
     process.on('SIGINT', () => teardownAndExit('SIGINT'));
     process.on('SIGTERM', () => teardownAndExit('SIGTERM'));
 
-    const SUPERVISOR_TICK_MS = parseInt(
-      process.env.GSTACK_SUPERVISOR_TICK_MS || '30000',
-      10,
-    );
-    const SUPERVISOR_GUARD_WINDOW_MS = 5 * 60_000;
-    const SUPERVISOR_GUARD_MAX = 5;
-    const SUPERVISOR_BACKOFF_MS = (process.env.GSTACK_SUPERVISOR_BACKOFF || '1000,2000,4000,8000,30000')
-      .split(',').map(s => parseInt(s.trim(), 10)).filter(n => Number.isFinite(n));
-    const respawns: number[] = [];
-
-    while (!supervisorExiting) {
-      await new Promise(resolve => setTimeout(resolve, SUPERVISOR_TICK_MS));
-      if (supervisorExiting) break;
-      const state = readState();
-      if (state?.pid && isProcessAlive(state.pid)) continue;
-      // Server died. Prune rolling window and check guard.
-      const now = Date.now();
-      while (respawns.length && now - respawns[0] > SUPERVISOR_GUARD_WINDOW_MS) {
-        respawns.shift();
-      }
-      if (respawns.length >= SUPERVISOR_GUARD_MAX) {
-        console.error(
-          `[browse] Supervisor: ${SUPERVISOR_GUARD_MAX} crashes in ${SUPERVISOR_GUARD_WINDOW_MS / 1000}s — giving up.`,
-        );
-        process.exit(1);
-      }
-      const attempt = respawns.length;
-      respawns.push(now);
-      const backoff = SUPERVISOR_BACKOFF_MS[Math.min(attempt, SUPERVISOR_BACKOFF_MS.length - 1)] ?? 30_000;
-      console.warn(`[browse] Supervisor: server PID gone — respawning in ${backoff}ms (attempt ${attempt + 1}/${SUPERVISOR_GUARD_MAX})...`);
-      await new Promise(resolve => setTimeout(resolve, backoff));
-      if (supervisorExiting) break;
-      try {
-        const respawned = await startServer(serverEnv);
-        console.log(`[browse] Supervisor: server respawned (PID ${respawned.pid}, port ${respawned.port}).`);
-        // Re-spawn the terminal-agent too; same env wiring as the initial connect.
-        try {
-          spawnTerminalAgent({
-            stateFile: config.stateFile,
-            serverPort: respawned.port,
-            cwd: config.projectDir,
-          });
-        } catch (err: any) {
-          console.warn(`[browse] Supervisor: terminal-agent respawn failed: ${err?.message || err}`);
-        }
-      } catch (err: any) {
-        console.error(`[browse] Supervisor: server respawn failed: ${err?.message || err}`);
-        // Let the next tick try again — the crash-loop guard already
-        // bounded the retries via the rolling window.
-      }
-    }
+    const outcome = await runHeadedSupervisor({
+      env: buildHeadedServerEnv(globalFlags),
+      tickMs: parseInt(process.env.GSTACK_SUPERVISOR_TICK_MS || '30000', 10),
+      backoffMs: (process.env.GSTACK_SUPERVISOR_BACKOFF || '1000,2000,4000,8000,30000')
+        .split(',').map(s => parseInt(s.trim(), 10)).filter(n => Number.isFinite(n)),
+      daemonLog: daemonLogPath(),
+      readState,
+      isProcessAlive,
+      startServer,
+      spawnTerminalAgent: (respawned) => {
+        spawnTerminalAgent({
+          stateFile: config.stateFile,
+          serverPort: respawned.port,
+          ownerPid: respawned.pid,
+          cwd: config.projectDir,
+        });
+      },
+      sleep: (ms) => new Promise(resolve => setTimeout(resolve, ms)),
+      now: Date.now,
+      isExiting: () => supervisorExiting,
+      log: (line) => console.log(line),
+      warn: (line) => console.warn(line),
+      error: (line) => console.error(line),
+    });
+    if (outcome === 'gave_up') process.exit(1);
     process.exit(0);
   }
 
@@ -1768,8 +2265,11 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
     // #1781: killing the daemon can orphan its Chromium child tree, which keeps
     // holding the SingletonLock and makes the next `connect` fail to launch.
     // Reap the orphan via the lock, then clear the lock files + state.
-    await killOrphanChromium();
-    cleanChromiumProfileLocks();
+    if (existingState.mode === 'headed') {
+      await killOrphanChromium();
+      cleanChromiumProfileLocks();
+    }
+    await reapRecordedChromium(existingState);
     // Xvfb orphan cleanup: if the recorded PID still matches our Xvfb (by
     // cmdline AND start-time), kill it. PID-only would risk killing a
     // recycled PID belonging to an unrelated process.
@@ -1804,6 +2304,10 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
       process.exit(0);
     }
     if (!isProcessAlive(stopState.pid) && !(await isServerHealthy(stopState.port))) {
+      // The daemon died abruptly (SIGKILL, crash) — the likeliest orphan case.
+      // Reap the recorded headless Chromium BEFORE destroying the state file,
+      // which is the only carrier of its identity (#2709).
+      await reapRecordedChromium(stopState);
       safeUnlinkQuiet(config.stateFile);
       console.log('No daemon running (cleaned stale state) — nothing to stop.');
       process.exit(0);
@@ -1820,8 +2324,13 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
       await killServer(stopState.pid);
       // Reap the orphaned Chromium child + clear its profile locks so the
       // NEXT launch is clean (same cleanup as the disconnect force path).
-      await killOrphanChromium();
-      cleanChromiumProfileLocks();
+      // The headless child has no SingletonLock — reap it via the recorded
+      // identity too (#2709).
+      if (stopState.mode === 'headed') {
+        await killOrphanChromium();
+        cleanChromiumProfileLocks();
+      }
+      await reapRecordedChromium(stopState);
       safeUnlinkQuiet(config.stateFile);
       console.log('Daemon stopped (forced — tabs/cookies/logins discarded).');
       process.exit(0);
@@ -1837,10 +2346,29 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
     await handleTunnel(commandArgs); // always exits
   }
 
-  // Special case: chain reads from stdin
-  if (command === 'chain' && commandArgs.length === 0) {
-    const stdin = await Bun.stdin.text();
-    commandArgs.push(stdin.trim());
+  // Special case: run-code preflight runs BEFORE ensureServer() so usage errors,
+  // bare calls (no implicit stdin read), Windows, and missing --file exit 2 cleanly.
+  if (command === 'run-code') {
+    const pre = preflightRunCodeCli(commandArgs);
+    if (!pre.ok) {
+      await writeStreamFlushed(process.stderr, pre.stderrText + '\n');
+      process.exit(pre.exitCode);
+    }
+    commandArgs.splice(0, commandArgs.length, ...pre.rewrittenArgs);
+  }
+
+  // Special case: chain reads from stdin. Synchronously: on Windows an awaited
+  // Bun.stdin.text() inside this un-awaited main() did not keep the event loop
+  // alive, so a piped flow exited 0 with nothing sent to the daemon (#3039).
+  // No flow (a terminal, empty input, an unreadable stdin) is a usage error
+  // before ensureServer(): it never boots a daemon.
+  if (command === 'chain' && extractSession(commandArgs).args.length === 0) {
+    const flow = readChainFlow(Boolean(process.stdin.isTTY), () => fs.readFileSync(0, 'utf8'));
+    if (!flow.ok) {
+      console.error(flow.error);
+      process.exit(1);
+    }
+    commandArgs.push(flow.flow);
   }
 
   // #2219 IRON RULE (pair-agent leg): capture whether a LIVE daemon predates
@@ -1859,13 +2387,18 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
     pairAgentPreexistingDaemonAlive = Boolean(preState?.pid && isProcessAlive(preState.pid));
   }
 
+  // `stop` wants no daemon, so it stops one started with other proxy/headed
+  // settings instead of refusing (the #915 refusal offers `browse stop`).
+  if (command === 'stop') globalFlags = { ...globalFlags, configHash: '' };
   let state = await ensureServer(globalFlags);
 
   // ─── Pair-Agent (post-server, pre-dispatch) ──────────────
   if (command === 'pair-agent') {
     // Ensure headed mode — the user should see the browser window
     // when sharing it with another agent. Feels safer, more impressive.
-    if (state.mode !== 'headed' && !hasFlag(commandArgs, '--headless')) {
+    if (globalFlags.publicOnly) {
+      console.log('[browse] public-only: pairing keeps the headless guarded browser (headed mode is not available in public-only mode yet).');
+    } else if (state.mode !== 'headed' && !hasFlag(commandArgs, '--headless')) {
       if (pairAgentPreexistingDaemonAlive && !globalFlags.forceRestart) {
         // #2219 IRON RULE: only an explicit --force-restart may kill a live
         // daemon. The headed switch is nice-to-have; the user's open tabs,
@@ -1909,6 +2442,19 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
   }
 
   await sendCommand(state, command, commandArgs);
+
+  // #2709: after a graceful stop, the daemon has closed Chromium via
+  // Playwright — but on macOS 26 the GPU process can survive that close and
+  // spin at ~800% CPU forever. The state snapshot read above still carries
+  // the launched child's identity; reap a verified survivor.
+  // Reap only after the daemon has finished its own shutdown: killing Chromium
+  // while the daemon is still closing reads as a crash, and the daemon exits(1)
+  // without removing its state file.
+  if (command === 'stop') {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && isProcessAlive(state.pid)) await Bun.sleep(100);
+    await reapRecordedChromium(state);
+  }
 
   // #1781: `focus` means "show me the window". The server-side focus activates
   // the page via CDP, but on macOS the app can still sit on another Space — pull

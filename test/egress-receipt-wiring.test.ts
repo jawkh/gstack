@@ -52,9 +52,23 @@ const POLARITY: Record<string, 'fail-closed' | 'fail-open'> = {
   'browse-tunnel (ngrok)': 'fail-closed',
   'gbrain-mcp-verify': 'fail-closed',
   'supabase-provision': 'fail-closed',
+  // the engine binary the user consented to download: an executable arriving
+  // on the machine unrecorded is worse than the install failing
+  'design-detect-engine-download': 'fail-closed',
+  // memorable-recall: a Claude Code hook hands the user's prompt JSON to a
+  // third-party binary on every prompt. Skipping one recall costs nothing;
+  // an unrecorded hand-off of user content is the thing the ledger exists to
+  // prevent, so it fails closed ("no receipt, no send").
+  'memorable-recall': 'fail-closed',
+  // distill-free-text (#4617): /plan-tune's dream cycle sends the answers the
+  // user typed to Anthropic. Skipping one distill costs nothing (the events
+  // stay undistilled for the next run), so no receipt, no send.
+  'distill-free-text': 'fail-closed',
   // fail-open: user-facing operations that must not die over an audit-log
   // hiccup; they warn on stderr and proceed.
   'design-openai': 'fail-open',
+  // #990: the same design commands on Gemini when no OpenAI key is set.
+  'design-gemini': 'fail-open',
   'update-check': 'fail-open',
   'security-dashboard': 'fail-open',
   'community-dashboard': 'fail-open',
@@ -74,6 +88,9 @@ const MODULE_SINKS = [
   // their writeReceipt calls fails CI, not just the tree-sweep scanner.
   'lib/code-intelligence/gbrain-adapter.ts',
   'lib/code-intelligence/sourcebot-adapter.ts',
+  // Multi-agent wave B3: the api outside-voice runner POSTs a review prompt
+  // (plan text, sensitive-class) to OpenAI or Anthropic; sink 'outside-voice-api'.
+  'lib/outside-voice-api.ts',
   // Unconditional: context-bill ships in the same tree as this tripwire. A
   // missing file must fail loudly (a rename/move that drops its receipt wiring
   // is exactly what this pins), not silently soften the assertion.
@@ -81,6 +98,26 @@ const MODULE_SINKS = [
   // supabase-provision engine (bin/gstack-gbrain-supabase-provision is a thin
   // bun-shebang entry over this module; the receipt lives at the api-call layer).
   'lib/gbrain-supabase-provision.ts',
+  // consent-gated engine download (install verb): receipt before the fetch, fail-closed
+  'bin/gstack-design-detect.ts',
+  // Multi-agent wave E3: contributor-mode asks GitHub for the PR author's
+  // repository permission (`gh api .../collaborators/<user>/permission`); the
+  // author login and repo slug leave the machine, sink 'contributor-mode'.
+  'lib/contributor-mode.ts',
+  // GSTA-156: gstack-pregate clear --run reads the repository's own Actions runs
+  // through gh and fetches a missing run head from origin by sha; sink 'run-evidence'.
+  'lib/run-evidence.ts',
+  // The Memorable bridge hook: gstack-owned code that hands each prompt to a
+  // vendor CLI. hosts/ has no curl/fetch for the scanner to see, so the
+  // receipt wiring is pinned here explicitly.
+  'hosts/claude/hooks/memorable-user-prompt-hook.ts',
+  // GSTA-156 P1: the sealed guard lists and fetches the destination's own
+  // refs/pull/<n>/head for squashes on its base, to skip commits it already
+  // holds; PR numbers leave the machine, sink 'sealed-guard' (fail-open).
+  'lib/sealed-guard.ts',
+  // #4617: a bash entry whose inline bun script sends the user's typed
+  // /plan-tune answers to Anthropic through the SDK; sink 'distill-free-text'.
+  'bin/gstack-distill-free-text',
 ];
 
 /** Shell sinks: must source the shared lib; every network op receipted. */
@@ -96,7 +133,7 @@ const SHELL_SINKS = [
   'bin/gstack-session-update',
 ];
 
-/** design files that talk to api.openai.com — all must use receiptedFetch. */
+/** design files that talk to an image provider (OpenAI or Gemini) — all must use receiptedFetch. */
 const DESIGN_SINKS = [
   'design/src/generate.ts',
   'design/src/variants.ts',
@@ -117,10 +154,26 @@ const SCANNER_EXEMPT: Record<string, string> = {
     'every git clone is inside an echoed instruction string (install docs); the script executes no network ops',
   'bin/gstack-gbrain-install':
     'user-invoked installer: bodyless HEAD reachability probe to github.com + clone of the public gbrain repo (user-directed install; no gstack state leaves the machine)',
+  'bin/gstack-capy-install':
+    'user-invoked installer that runs before any gstack checkout exists (so the egress lib is not yet available): clone of the public gstack repo and a download of the pinned Bun release archive from GitHub, SHA-256 verified before anything is installed; no gstack state leaves the machine',
+  'bin/gstack-node-runtime.sh':
+    'sourced only by bin/gstack-capy-install (same pre-checkout installer context): downloads the project-pinned Node release archive and its SHASUMS256.txt from nodejs.org, SHA-256 checked before anything is installed; bodyless GETs, no gstack state leaves the machine',
+  'bin/gstack-doctor-check.sh':
+    'git fetch appears only in the revision row\'s fix string (the command the user runs to move the checkout)',
   'bin/gstack-next-version':
     'fetches the user\'s own repo\'s base branch for version-claim freshness — a user-repo dev-workflow op, not gstack-state egress',
+  'bin/gstack-vendored-verify':
+    'git fetch appears only in the fix string of the base-resolution error; the CLI\'s own upstream fetches live in lib/review-vendored.ts (anonymous download of allowlisted public upstreams by commit, no gstack or user state sent)',
   'bin/gstack-version-bump':
     'git fetch appears only in an error-message string',
+  'bin/gstack-worktree-audit':
+    'read-only audit: best-effort fetch of the user\'s own repo\'s base branch so the MERGED column is current (skipped with --no-fetch) — a user-repo dev-workflow op like gstack-next-version\'s, not gstack-state egress',
+  'lib/default-base.ts':
+    'read-only `git ls-remote --symref <remote> HEAD` of the user\'s own repo (5 s timeout, prompts off) to learn its live default branch, run only when the cached origin/HEAD names the checked-out branch (GST-774) — a user-repo dev-workflow op like gstack-next-version\'s, not gstack-state egress',
+  'lib/first-use-github-probe.ts':
+    'read-only `git ls-remote -- https://github.com/<owner>/<repo>.git HEAD` fallback (15 s timeout, prompts off) when `gstack-first-use links` checks a user-specified login_gated private GitHub repository URL and `gh` is unavailable or unauthenticated — reachability probe only, no gstack state leaves the machine',
+  'bin/gstack-state-matrix':
+    'git fetch appears only in an error-message string (the fix the user runs when origin/<base> has no merge base)',
   'bin/gstack-redact-prepush':
     'git push mentions are hook documentation strings (bypass instructions)',
   'browse/src/security-classifier.ts':
@@ -135,6 +188,16 @@ const SCANNER_EXEMPT: Record<string, string> = {
     'served-page JS talking to its own loopback server (same-origin relative fetch)',
   'design/src/compare.ts':
     'served-page JS talking to its own loopback server (relative ./api fetch)',
+  'crew/scripts/gate-cost-replay.ts':
+    'developer-invoked read-only measurement (GSTA-49 T0): git fetch of gstack\'s own origin by SHA (old PR heads and tested merge commits) so past PR gates can be replayed; a download only, no gstack or user state leaves the machine',
+  'scripts/windows-held-install-fixture.sh':
+    'CI-only fixture for the Windows Setup E2E held-install jobs: fetches one pinned release commit of gstack\'s own public repo from the workflow checkout\'s origin (a download only) and pushes to a bare repo under $RUNNER_TEMP; never runs on a user machine, and no gstack or user state leaves the runner',
+  'scripts/judge-calibration.ts':
+    'developer-invoked eval tooling: calibrates the eval suite\'s model judges by sending committed test fixtures (test/fixtures/judge-calibration) to Anthropic with the developer\'s own key; it imports test helpers and never runs from an installed skill, and no user state is sent',
+  'scripts/preflight-agent-sdk.ts':
+    'developer-invoked eval preflight: with --live it sends one fixed ~15-token prompt to Anthropic through the Agent SDK with the developer\'s own key to check the SDK event shape before paid evals; it imports test helpers and never runs from an installed skill, and no user state is sent',
+  'scripts/ubicloud':
+    'developer-invoked test infrastructure: Ubicloud API calls (VM create/show/destroy) with the developer\'s own token, the checkout streamed over SSH to that developer\'s own ephemeral VM, and toolchain downloads run on the VM; no installed-gstack user state is sent',
   // Skill prose templates: these render agent-executed instructions (the
   // agent runs git in the USER\'S repo at the user\'s direction), they are
   // not gstack binaries. Includes the preamble-generated brain-sync block —
@@ -142,6 +205,16 @@ const SCANNER_EXEMPT: Record<string, string> = {
   'scripts/resolvers':
     'skill prose templates — agent-executed instructions rendered into SKILL.md, not gstack binaries',
 };
+
+// Documented non-sink (not an exemption; nothing here matches the scanner):
+// bin/gstack-design-detect.ts `scan` spawns a third-party engine binary
+// (impeccable) over local file paths under the repo root or the design-report
+// allow-list. URL targets are refused, so gstack never asks the engine to touch
+// the network; the engine's own network behavior is not audited by gstack
+// (NOTICE.md says so). This is a class the tripwire cannot see — a spawned
+// binary, not curl/fetch/git — recorded here so the posture is explicit. The
+// same file's `install` verb IS a sink (the consented engine download) and is
+// registered in MODULE_SINKS above with fail-closed polarity.
 
 function isExempt(rel: string): string | undefined {
   for (const [key, reason] of Object.entries(SCANNER_EXEMPT)) {
@@ -173,6 +246,20 @@ const CURL_OP = /(^|[|&;(`]|\s|\$\()curl\s/;
 // fetch() with an absolute http(s) URL (loopback filtered separately).
 const FETCH_ABS = /(^|[^A-Za-z])fetch(Fn|Impl)?\(\s*[`'"]https?:\/\//;
 
+// Model-provider calls (#4617). An SDK request method is a send whatever
+// the URL, and it can hide inside a shell script's inline `bun -e` string,
+// so it counts in shell files too and needs a receipt in the 30 lines above.
+const PROVIDER_SDK_CALL =
+  /\.(?:beta\.)?messages\.(?:create|stream|countTokens)\(|\.chat\.completions\.(?:create|stream)\(|\.responses\.(?:create|stream)\(|\.generateContent(?:Stream)?\(/;
+// A file that loads a provider SDK, or names a provider API host and makes
+// an HTTP call (the URL is usually built from a base constant, out of the
+// per-line scanner's sight), must write a receipt somewhere in the file.
+const PROVIDER_SDK_IMPORT =
+  /(?:from\s+|require\(\s*|import\(\s*)['"](?:@anthropic-ai\/sdk|@anthropic-ai\/claude-agent-sdk|openai|@google\/genai|@google\/generative-ai|@mistralai\/mistralai|groq-sdk)['"]/;
+const PROVIDER_HOST =
+  /\b(?:api\.anthropic\.com|api\.openai\.com|generativelanguage\.googleapis\.com|openrouter\.ai|api\.x\.ai|api\.mistral\.ai|api\.groq\.com|api\.deepseek\.com)\b/;
+const HTTP_CALL = /(^|[^A-Za-z.])fetch(Fn|Impl)?\(|(^|[|&;(`]|\s|\$\()curl\s/;
+
 function isTextFile(full: string): boolean {
   try {
     const buf = fs.readFileSync(full);
@@ -196,8 +283,7 @@ function* walk(dir: string): Generator<string> {
  * loopback lines, `command -v` probes, message-emitting lines, and shell
  * heredoc bodies (echoed instructions are not executed ops).
  */
-function scanFile(rel: string): string[] {
-  const src = read(rel);
+function scanFile(rel: string, src: string = read(rel)): string[] {
   const isTs = /\.(ts|js|mjs|tsx)$/.test(rel);
   const lines = src.split('\n');
   const offenders: string[] = [];
@@ -223,14 +309,36 @@ function scanFile(rel: string): string[] {
     const tsExecGit =
       GIT_SPAWN_OP.test(line) ||
       (GIT_REMOTE_OP.test(line) && /\b(spawn|spawnSync|exec|execSync|execFileSync|runCommand)\b/.test(line));
-    const isNetOp = isTs
-      ? FETCH_ABS.test(line) || tsExecGit
-      : CURL_OP.test(line) || GIT_REMOTE_OP.test(line);
+    const isNetOp =
+      PROVIDER_SDK_CALL.test(line) ||
+      (isTs ? FETCH_ABS.test(line) || tsExecGit : CURL_OP.test(line) || GIT_REMOTE_OP.test(line));
     if (!isNetOp) continue;
     if (guarded(lines, i)) continue;
     offenders.push(`${rel}:${i + 1}: ${line.trim().slice(0, 100)}`);
   }
   return offenders;
+}
+
+/**
+ * File-level model-provider check (#4617): a file that loads a provider SDK,
+ * or names a provider API host and makes an HTTP call, must contain a receipt
+ * marker. Comment and message lines do not count as either.
+ */
+function scanProviderFile(rel: string, src: string = read(rel)): string[] {
+  let provider: string | null = null;
+  let http = false;
+  let receipt = false;
+  for (const line of src.split('\n')) {
+    if (RECEIPT_MARKER.test(line)) receipt = true;
+    const trimmed = line.trimStart();
+    if (/^(#|\/\/|\*|\/\*)/.test(trimmed) || /^(echo|printf|emit|die|fail|log)\b/.test(trimmed)) continue;
+    if (HTTP_CALL.test(line)) http = true;
+    if (provider === null && PROVIDER_SDK_IMPORT.test(line)) provider = `loads a provider SDK: ${line.trim().slice(0, 80)}`;
+    if (provider === null && PROVIDER_HOST.test(line)) provider = `names a provider API host: ${line.trim().slice(0, 80)}`;
+  }
+  const sdk = provider?.startsWith('loads') ?? false;
+  if (provider === null || receipt || (!sdk && !http)) return [];
+  return [`${rel}: ${provider} (no egress receipt in the file)`];
 }
 
 describe('egress receipt wiring tripwire', () => {
@@ -315,8 +423,11 @@ describe('egress receipt wiring tripwire', () => {
     expect(closed.sort()).toEqual([
       'brain-sync',
       'browse-tunnel (ngrok)',
+      'design-detect-engine-download',
+      'distill-free-text',
       'gbrain-mcp-verify',
       'gbrain-sync',
+      'memorable-recall',
       'memory-ingest',
       'supabase-provision',
       'telemetry-sync',
@@ -324,6 +435,7 @@ describe('egress receipt wiring tripwire', () => {
     expect(open.sort()).toEqual([
       'community-dashboard',
       'context-bill --exact',
+      'design-gemini',
       'design-openai',
       'git-class user ops (artifacts-init, brain-restore, session-update)',
       'security-dashboard',
@@ -350,14 +462,62 @@ describe('egress receipt wiring tripwire', () => {
     expect(provision).toContain('fail-closed');
     expect(provision.indexOf('writeReceipt(')).toBeGreaterThan(0);
     expect(provision.indexOf('writeReceipt(')).toBeLessThan(provision.indexOf('ctx.fetchImpl('));
+    // memorable-recall (closed): the hook's receipt precedes the vendor spawn
+    // (marker-based: the policy lookup spawns git earlier, so plain
+    // `runExternal(` order would be the wrong thing to pin) and a receipt
+    // failure skips the vendor. The behavioural proof lives in
+    // test/memorable-user-prompt-hook.test.ts.
+    const memo = read('hosts/claude/hooks/memorable-user-prompt-hook.ts');
+    expect(memo).toContain('fail-closed');
+    expect(memo.indexOf('writeReceipt(')).toBeGreaterThan(0);
+    expect(memo.indexOf('writeReceipt(')).toBeLessThan(memo.indexOf('// VENDOR SPAWN'));
     // design (open): the wrapper catches receipt errors and proceeds.
     const rf = read('design/src/receipted-fetch.ts');
     expect(rf).toContain('fail-open');
     expect(rf.indexOf('writeReceipt(')).toBeLessThan(rf.indexOf('fetchImpl(url, init)'));
+    // distill-free-text (closed): receipt before the SDK call, refusal exits.
+    const distill = read('bin/gstack-distill-free-text');
+    expect(distill).toMatch(/sink:\s*"distill-free-text"/);
+    expect(distill).toContain('fail-closed');
+    expect(distill.indexOf('writeReceipt(')).toBeGreaterThan(0);
+    expect(distill.indexOf('writeReceipt(')).toBeLessThan(distill.indexOf('client.messages.create('));
+  });
+
+  test('model-provider scanner: an unreceipted SDK or HTTP call fails, a receipted one passes', () => {
+    const tsSdk = [
+      "import Anthropic from '@anthropic-ai/sdk';",
+      'const client = new Anthropic();',
+      "const resp = await client.messages.create({ model: 'm', max_tokens: 1, messages: [] });",
+    ].join('\n');
+    const bashSdk = [
+      '#!/usr/bin/env bash',
+      "RESULT=$(bun -e '",
+      '  const OpenAI = require("openai").default;',
+      '  const resp = await new OpenAI().chat.completions.create({ model: "m", messages: [] });',
+      "')",
+    ].join('\n');
+    const tsHttp = [
+      "const BASE = 'https://generativelanguage.googleapis.com/v1beta';",
+      'export async function call(body: string) {',
+      '  return fetch(`${BASE}/models/x:generateContent`, { method: "POST", body });',
+      '}',
+    ].join('\n');
+    for (const [rel, src] of [['lib/fake-sdk.ts', tsSdk], ['bin/gstack-fake-sdk', bashSdk], ['lib/fake-http.ts', tsHttp]]) {
+      expect([...scanFile(rel, src), ...scanProviderFile(rel, src)].length, `${rel} must be flagged`).toBeGreaterThan(0);
+    }
+    const wired = tsSdk.replace(
+      'const resp',
+      "writeReceipt({ sink: 's', host: 'api.anthropic.com', payloadClass: 'c', consent: 'k' });\nconst resp",
+    );
+    expect([...scanFile('lib/fake-sdk.ts', wired), ...scanProviderFile('lib/fake-sdk.ts', wired)]).toEqual([]);
+    // Negative control: the known-wired model senders in the tree still pass.
+    for (const rel of ['lib/outside-voice-api.ts', 'lib/context-bill.ts', 'design/src/provider.ts', 'bin/gstack-distill-free-text']) {
+      expect([...scanFile(rel), ...scanProviderFile(rel)], rel).toEqual([]);
+    }
   });
 
   test('NEW-SINK SCANNER: every outbound network op in the tree is wired or reasoned-exempt', () => {
-    const SWEEP = ['bin', 'lib', 'scripts', 'design/src', 'browse/src'];
+    const SWEEP = ['bin', 'lib', 'scripts', 'crew/bin', 'crew/lib', 'crew/scripts', 'design/src', 'browse/src', 'hosts'];
     const offenders: string[] = [];
     for (const dirRel of SWEEP) {
       const dir = path.join(ROOT, dirRel);
@@ -366,7 +526,7 @@ describe('egress receipt wiring tripwire', () => {
         const rel = path.relative(ROOT, full).split(path.sep).join('/');
         if (!/\.(ts|js|mjs|sh|tsx)$/.test(rel) && !isTextFile(full)) continue;
         if (isExempt(rel)) continue;
-        offenders.push(...scanFile(rel));
+        offenders.push(...scanFile(rel), ...scanProviderFile(rel));
       }
     }
     expect(

@@ -1,7 +1,9 @@
 /**
  * /plan-devex-review AskUserQuestion floor regression (gate, paid, real-PTY).
  *
- * See test/skill-e2e-plan-eng-finding-floor.test.ts for the contract.
+ * Contract: a seeded forcing finding must fire at least one AskUserQuestion
+ * before the review writes its plan or exits plan mode (the /plan-eng-review
+ * floor that first pinned it retired with that skill, GST-1698).
  */
 
 import { test } from 'bun:test';
@@ -20,6 +22,15 @@ describeE2E('/plan-devex-review AskUserQuestion floor (gate)', () => {
         skillName: 'plan-devex-review',
         slashCommand: '/plan-devex-review',
         followUpPrompt: FORCING_FLOOR_DEVEX,
+        productType: 'sdk-documentation',
+        devexSetupContext: [
+          'Confirmed persona: a hands-on developer making a first SDK call.',
+          'The declared onboarding facts are:',
+          FORCING_FLOOR_DEVEX.split('## Onboarding flow\n')[1]!,
+          'No measured turnaround, outputs, or runtime behavior were supplied. Keep predictions and unknowns labeled.',
+          "This supplies persona and empathy context only; proposed fixes and scope changes remain undecided. Follow the skill's normal interactive decision workflow for target, magical moment, and remedy choices.",
+        ].join(' ').replace(/\s+/g, ' '),
+        requestedPlanPath: '/tmp/gstack-test-plan-devex-floor.md',
         // LIVE-REPO CWD: PTY session needs the repo cwd — gstack skill
         // registry + hermetic pre-trusted dir (hermetic-env trustedDirs).
         cwd: process.cwd(),

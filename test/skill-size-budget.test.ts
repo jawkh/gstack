@@ -1,9 +1,11 @@
 /**
  * Per-skill SKILL.md size budget regression (v1.46.0.0 T5).
  *
- * Asserts that no skill's generated SKILL.md grew beyond the v1.47.0.0
- * baseline. Catches preamble/resolver changes that bloat skills back to
- * the pre-compression size. Free — pure file IO + JSON diff.
+ * Asserts that no skill's startup context grew beyond the baseline: its
+ * generated SKILL.md, plus sections/preamble.md for a tier 2+ skill that
+ * points to the shared preamble (readSkillStartup), the same measure as the
+ * shrink floor below. Catches preamble/resolver changes that bloat skills
+ * back to the pre-compression size. Free — pure file IO + JSON diff.
  *
  * Baseline rebased v1.44.1 → v1.47.0.0 in the AskUserQuestion split-rule
  * PR after main merged GSTACK_PLAN_MODE + /spec, pushing the v1.44.1
@@ -14,12 +16,18 @@
  * compares LIVE eval runs (tool calls, turns, cost); this one compares
  * static SKILL.md sizes. Both gate-tier.
  *
- * The baseline lives at test/fixtures/parity-baseline-v1.69.1.0.json,
+ * Baseline rebased v1.69.1.0 → v1.81.0.0: the Aside-first browser contract
+ * ({{ASIDE_SETUP}}) plus the gstack-browser fallback block now ride in every
+ * browsing skill (~9KB), which pushed benchmark and scrape past 1.5× of the
+ * v1.69.1.0 anchor. Deliberate, corpus-wide, receipted in the v1.81.0.0
+ * CHANGELOG; the v1.69.1.0 fixture is in git history.
+ *
+ * The previous baseline lived at test/fixtures/parity-baseline-v1.69.1.0.json,
  * re-captured 2026-08-25 during token-reduction Phase 1 (bash consolidation
  * moved ~11-13KB of inline preamble bash per skill into bin/gstack-skill-start
  * and bin/gstack-skill-end — a deliberate corpus-wide shrink; receipt:
- * gstack-context-bill --diff in PR #2691). The prior v1.47.0.0 fixture stays
- * on disk for history. Live pins at capture time: this test (shrink floor)
+ * gstack-context-bill --diff in PR #2691). The prior v1.47.0.0 fixture is in
+ * git history. Live pins at capture time: this test (shrink floor)
  * and test/parity-suite.test.ts vs parity-baseline-v1.64.1.0.json (growth).
  *
  * Override:
@@ -40,9 +48,10 @@ import { execSync } from 'child_process';
 import { captureBaseline, extractDescription, type ParityBaseline } from './helpers/capture-parity-baseline';
 import { logBudgetOverride } from './helpers/budget-override';
 import { CARVED_SKILLS } from './helpers/carve-guards';
+import { readSkillStartup } from './helpers/skill-startup';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '..');
-const BASELINE_PATH = path.join(REPO_ROOT, 'test', 'fixtures', 'parity-baseline-v1.69.1.0.json');
+const BASELINE_PATH = path.join(REPO_ROOT, 'test', 'fixtures', 'parity-baseline-v1.81.0.0.json');
 
 // Default per-skill ratio is 1.50 (50% growth tolerance). Adjusted v1.52.0.0
 // (cathedral cap audit) from 1.05 → 1.50: a 5% ratio tripped on legitimate
@@ -53,6 +62,9 @@ const BASELINE_PATH = path.join(REPO_ROOT, 'test', 'fixtures', 'parity-baseline-
 // separately with a hard ceiling.
 const DEFAULT_RATIO = 1.50;
 const RATIO = Number(process.env.GSTACK_SIZE_BUDGET_RATIO) || DEFAULT_RATIO;
+/** What a skill loads at startup: SKILL.md plus a tier 2+ skill's shared sections/preamble.md. */
+const startupBytes = (skill: string): number =>
+  Buffer.byteLength(readSkillStartup(path.join(REPO_ROOT, skill, 'SKILL.md')), 'utf-8');
 
 interface Regression {
   skill: string;
@@ -62,11 +74,11 @@ interface Regression {
 }
 
 describe('SKILL.md size budget regression (gate, free)', () => {
-  test('parity-baseline-v1.69.1.0.json exists', () => {
+  test('parity-baseline-v1.81.0.0.json exists', () => {
     expect(fs.existsSync(BASELINE_PATH)).toBe(true);
   });
 
-  test('no skill exceeds v1.69.1.0 baseline size × ratio', () => {
+  test('no skill exceeds v1.81.0.0 baseline size × ratio', () => {
     const baseline: ParityBaseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf-8'));
     const current = captureBaseline({ repoRoot: REPO_ROOT });
 
@@ -74,12 +86,13 @@ describe('SKILL.md size budget regression (gate, free)', () => {
     for (const [skill, before] of Object.entries(baseline.skills)) {
       const after = current.skills[skill];
       if (!after) continue; // skill removed since v1.44 — not a regression
-      if (after.skillMdBytes <= before.skillMdBytes * RATIO) continue;
+      const afterBytes = startupBytes(skill);
+      if (afterBytes <= before.skillMdBytes * RATIO) continue;
       regressions.push({
         skill,
         beforeBytes: before.skillMdBytes,
-        afterBytes: after.skillMdBytes,
-        growth: after.skillMdBytes / before.skillMdBytes,
+        afterBytes,
+        growth: afterBytes / before.skillMdBytes,
       });
     }
 
@@ -114,12 +127,13 @@ describe('SKILL.md size budget regression (gate, free)', () => {
 
   test('total corpus byte count does not regress past baseline × ratio', () => {
     const baseline: ParityBaseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf-8'));
-    const current = captureBaseline({ repoRoot: REPO_ROOT });
-    const ratio = current.totalCorpusBytes / baseline.totalCorpusBytes;
-    if (current.totalCorpusBytes <= baseline.totalCorpusBytes * RATIO) {
+    const currentBytes = Object.keys(captureBaseline({ repoRoot: REPO_ROOT }).skills)
+      .reduce((sum, skill) => sum + startupBytes(skill), 0);
+    const ratio = currentBytes / baseline.totalCorpusBytes;
+    if (currentBytes <= baseline.totalCorpusBytes * RATIO) {
       // eslint-disable-next-line no-console
       console.log(
-        `[skill-size-budget] corpus OK: ${baseline.totalCorpusBytes} → ${current.totalCorpusBytes} bytes (×${ratio.toFixed(3)})`,
+        `[skill-size-budget] corpus OK: ${baseline.totalCorpusBytes} → ${currentBytes} bytes (×${ratio.toFixed(3)})`,
       );
       return;
     }
@@ -128,13 +142,13 @@ describe('SKILL.md size budget regression (gate, free)', () => {
       logBudgetOverride({
         scope: 'skill-size-budget-corpus',
         reason: overrideReason,
-        details: { ratio: RATIO, observed: ratio, before: baseline.totalCorpusBytes, after: current.totalCorpusBytes },
+        details: { ratio: RATIO, observed: ratio, before: baseline.totalCorpusBytes, after: currentBytes },
       });
       return;
     }
     throw new Error(
       `Total corpus regressed past v1.47.0.0 baseline × ${RATIO}: ` +
-      `${baseline.totalCorpusBytes} → ${current.totalCorpusBytes} bytes (×${ratio.toFixed(3)}). ` +
+      `${baseline.totalCorpusBytes} → ${currentBytes} bytes (×${ratio.toFixed(3)}). ` +
       `Override: set GSTACK_SIZE_BUDGET_OVERRIDE_REASON to allow.`,
     );
   });
@@ -146,7 +160,7 @@ describe('SKILL.md size budget regression (gate, free)', () => {
    * a tiny noise floor. A skill that was 100 KB at v1.47.0.0 and shrinks to
    * 250 bytes passes that check despite losing 99.75% of content. The
    * parity-suite content invariants cover this for 10 hand-picked skills
-   * (cso, ship, plan-ceo, etc.); the remaining 41 skills had no per-skill
+   * (ship, plan-ceo, etc.); the remaining 41 skills had no per-skill
    * shrinkage floor.
    *
    * Floor: 80% of the v1.47.0.0 baseline. v1.46 actual shrinkage is <1% per
@@ -182,11 +196,38 @@ describe('SKILL.md size budget regression (gate, free)', () => {
     //   preamble-tier frontmatter fell through `?? 4`). Their tiers are now
     //   declared correctly (1-2), shedding the tier-2..4 onboarding prose they
     //   never should have carried (-271 lines each for tier 1).
+    // - browse: the baseline measured the headless-browse skill with its ~17 KB
+    //   $B command reference + snapshot-flag tables inline. /browse drives the
+    //   Aside browser first and carries the Aside contract in the skeleton; the
+    //   command tables live in the carved browse/sections/command-list.md.
     const INTENTIONAL_SHRINKS = new Set<string>([
       'spec',
       'scrape', 'diagram', 'open-gstack-browser',
       'landing-report', 'pair-agent', 'skillify',
+      'browse',
     ]);
+    // GST-4723 / B1.2a: pulling sections/preamble.md off the hot path (23.3 KB -> 1.3 KB)
+    // deliberately shrank non-carved skills that load the preamble below 80% of v1.81.0.0.
+    // Keep a tight 85% floor against their lean-preamble startup bytes so accidental body
+    // strips are still caught on every one of these skills.
+    const LEAN_PREAMBLE_FLOOR_BYTES: Record<string, number> = {
+      'benchmark-models': 9_100,
+      'canary': 23_400,
+      'context-save': 4_200, // Minimal housekeeping tier (preamble-tier: 0, no shared preamble; measured startup 5,037 B)
+      'devex-review': 46_900,
+      'document-generate': 17_800,
+      'health': 16_200,
+      'ios-clean': 6_100,
+      'ios-design-review': 6_700,
+      'ios-fix': 5_700,
+      'ios-qa': 15_800,
+      'ios-sync': 6_200,
+      'make-pdf': 13_200,
+      'plan-tune': 28_400,
+      'setup-browser-cookies': 6_800,
+      'setup-deploy': 17_000,
+      'sync-gbrain': 31_600,
+    };
 
     const undershoots: Array<{
       skill: string; beforeBytes: number; afterBytes: number; ratio: number;
@@ -196,10 +237,22 @@ describe('SKILL.md size budget regression (gate, free)', () => {
       if (INTENTIONAL_SHRINKS.has(skill)) continue;
       const after = current.skills[skill];
       if (!after) continue; // skill removed since baseline — separate concern
-      const ratio = after.skillMdBytes / before.skillMdBytes;
+      // A tier 2+ skill's shared preamble moved to sections/preamble.md, which
+      // its SKILL.md requires at startup: measure what it loads, not the move.
+      const afterBytes = startupBytes(skill);
+      const leanFloor = LEAN_PREAMBLE_FLOOR_BYTES[skill];
+      if (leanFloor !== undefined) {
+        if (afterBytes < leanFloor) {
+          undershoots.push({
+            skill, beforeBytes: leanFloor, afterBytes, ratio: afterBytes / leanFloor,
+          });
+        }
+        continue;
+      }
+      const ratio = afterBytes / before.skillMdBytes;
       if (ratio < MIN_RATIO) {
         undershoots.push({
-          skill, beforeBytes: before.skillMdBytes, afterBytes: after.skillMdBytes, ratio,
+          skill, beforeBytes: before.skillMdBytes, afterBytes, ratio,
         });
       }
     }
@@ -232,32 +285,82 @@ describe('SKILL.md size budget regression (gate, free)', () => {
     );
   });
 
-  test('catalog token estimate stays compressed (v1.45 target ≤ 7000)', () => {
+  test('extractDescription parses YAML scalars and stops at hyphenated and block keys', () => {
+    const inlineMd = [
+      '---',
+      'name: sample',
+      'description: "Short inline description. (gstack)"',
+      'allowed-tools:',
+      '  - Bash',
+      'triggers:',
+      '  - sample trigger',
+      'hooks:',
+      '  PreToolUse: []',
+      'contract:',
+      '  version: 1',
+      'gbrain:',
+      '  schema: 1',
+      '---',
+      '# Body',
+    ].join('\n');
+    expect(extractDescription(inlineMd)).toBe('Short inline description. (gstack)');
+
+    const blockMd = [
+      '---',
+      'name: sample',
+      'description: |+',
+      '  First line of block description.',
+      '  Second line of block description. (gstack)',
+      'allowed-tools:',
+      '  - Read',
+      'triggers:',
+      '  - sample trigger',
+      '---',
+      '# Body',
+    ].join('\n');
+    expect(extractDescription(blockMd)).toBe('First line of block description.\nSecond line of block description. (gstack)');
+
+    const foldedPlainMd = [
+      '---',
+      'name: sample',
+      'description: First line',
+      '  continued on second line. (gstack)',
+      'allowed-tools:',
+      '  - Read',
+      '---',
+      '# Body',
+    ].join('\n');
+    expect(extractDescription(foldedPlainMd)).toBe('First line continued on second line. (gstack)');
+  });
+
+  test('catalog token estimate stays compressed around true descriptions (target ≤ 2300)', () => {
     // Measure COMMITTED content (git show HEAD:), not the live tree. Under
     // the parallel free-suite runner, sibling workers regenerate real
     // SKILL.md files mid-run (gen-skill-docs regen tests), so the live-tree
     // estimate was a moving target: 4177 solo, 8356 and 8041 in two parallel
     // runs. A repo-budget ratchet measures the catalog that ships; CI always
     // checks the PR's committed tree anyway.
-    const trackedPaths = execSync('git ls-files -- "*/SKILL.md"', { cwd: REPO_ROOT, encoding: 'utf-8' })
+    // List paths from HEAD too: a staged-but-uncommitted skill is in the index
+    // but not yet in HEAD, so `git ls-files` + `git show HEAD:` disagree.
+    const trackedPaths = execSync('git ls-tree -r --name-only HEAD', { cwd: REPO_ROOT, encoding: 'utf-8', timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })
       .split('\n')
-      .filter(Boolean)
-      .filter((p) => p.split('/').length === 2);
+      .filter((p) => p.endsWith('/SKILL.md') && p.split('/').length === 2);
     let descriptionBytes = 0;
     for (const rel of trackedPaths) {
       const committed = execSync(`git show HEAD:${JSON.stringify(rel)}`, {
         cwd: REPO_ROOT,
         encoding: 'utf-8',
         maxBuffer: 8 * 1024 * 1024,
+        timeout: 30_000,
       });
       descriptionBytes += Buffer.byteLength(extractDescription(committed), 'utf-8');
     }
     const catalogTokens = Math.round(descriptionBytes / 4);
     const trackedCount = trackedPaths.length;
-    const v145Target = 7000;
-    if (catalogTokens <= v145Target) {
+    const catalogTarget = 2300;
+    if (catalogTokens <= catalogTarget) {
       // eslint-disable-next-line no-console
-      console.log(`[skill-size-budget] catalog OK: ~${catalogTokens} tokens (target ≤${v145Target}, ${trackedCount} tracked skills)`);
+      console.log(`[skill-size-budget] catalog OK: ~${catalogTokens} tokens (target ≤${catalogTarget}, ${trackedCount} tracked skills)`);
       return;
     }
     const overrideReason = process.env.GSTACK_SIZE_BUDGET_OVERRIDE_REASON?.trim();
@@ -265,12 +368,12 @@ describe('SKILL.md size budget regression (gate, free)', () => {
       logBudgetOverride({
         scope: 'skill-size-budget-catalog',
         reason: overrideReason,
-        details: { target: v145Target, observed: catalogTokens },
+        details: { target: catalogTarget, observed: catalogTokens },
       });
       return;
     }
     throw new Error(
-      `Catalog token estimate regressed past v1.45 target: ${catalogTokens} tokens > ${v145Target}. ` +
+      `Catalog token estimate regressed past target: ${catalogTokens} tokens > ${catalogTarget}. ` +
       `T4 catalog trim should keep this under control. Override: set GSTACK_SIZE_BUDGET_OVERRIDE_REASON to allow.`,
     );
   });

@@ -107,7 +107,7 @@ Write your findings to ${dir}/review-output.md`,
 
     // Extract only Step 0 (base branch detection) from ship/SKILL.md
     // (copying the full 1900-line file causes agent context bloat and flaky timeouts)
-    const fullShipSkill = fs.readFileSync(path.join(ROOT, 'ship', 'SKILL.md'), 'utf-8');
+    const fullShipSkill = fs.readFileSync(path.join(ROOT, 'ship', 'sections', 'preflight.md'), 'utf-8');
     const step0Start = fullShipSkill.indexOf('## Step 0: Detect platform and base branch');
     const step0End = fullShipSkill.indexOf('## Step 1: Pre-flight');
     const shipSection = fullShipSkill.slice(step0Start, step0End > step0Start ? step0End : undefined);
@@ -184,7 +184,7 @@ describeIfSelected('Review Dashboard Via Attribution', ['review-dashboard-via'],
     run('git', ['commit', '-m', 'feat: update']);
 
     // Get HEAD commit for review entries
-    const headResult = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: dashDir, stdio: 'pipe' });
+    const headResult = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: dashDir, stdio: 'pipe', timeout: 30_000 });
     const commit = headResult.stdout.toString().trim();
 
     // Pre-populate review log with autoplan-sourced entries
@@ -212,7 +212,7 @@ describeIfSelected('Review Dashboard Via Attribution', ['review-dashboard-via'],
 
     // Extract only the Review Readiness Dashboard section from ship/SKILL.md
     // (copying the full 1900-line file causes agent context bloat and timeouts)
-    const fullSkill = fs.readFileSync(path.join(ROOT, 'ship', 'SKILL.md'), 'utf-8');
+    const fullSkill = fs.readFileSync(path.join(ROOT, 'ship', 'sections', 'preflight.md'), 'utf-8');
     const dashStart = fullSkill.indexOf('## Review Readiness Dashboard');
     const dashEnd = fullSkill.indexOf('\n---\n', dashStart);
     const dashSection = fullSkill.slice(dashStart, dashEnd > dashStart ? dashEnd : undefined);
@@ -258,10 +258,9 @@ Write the dashboard output to ${dashDir}/dashboard-output.md`,
 
     // Check dashboard output for via attribution
     const dashPath = path.join(dashDir, 'dashboard-output.md');
-    const allOutput = [
-      result.output || '',
-      ...result.toolCalls.map(tc => tc.output || ''),
-    ].join('\n').toLowerCase();
+    // Keep assertions on produced output: the source template itself contains
+    // the expected attribution, so a Read result cannot prove a dashboard ran.
+    const allOutput = (result.output || '').toLowerCase();
 
     // Verify via attribution appears somewhere (conversation or file)
     let dashContent = '';

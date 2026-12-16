@@ -92,6 +92,7 @@ export interface TemplateContext {
   paths: HostPaths;
   preambleTier?: number;  // 1-4, controls which preamble sections are included
   model?: Model;  // model family for behavioral overlay. Omitted/undefined → no overlay.
+  explicitModel?: boolean;  // true when --model was explicitly passed (so --model gpt still emits its overlay on lean).
   interactive?: boolean;  // true → emit plan-mode handshake in preamble. Generator-only, not written to SKILL.md.
   /**
    * Build-time compression mode. Defaults to 'default'.
@@ -111,6 +112,53 @@ export interface TemplateContext {
    * Terse builds make the compression structural — bytes never ship in the first place.
    */
   explainLevel?: 'default' | 'terse';
+  /**
+   * Install-context render contract (docs/ADDING_A_HOST.md): absolute install
+   * root a per-install render serves (`gen-skill-docs --install-root`).
+   * null/undefined = the host's default root (committed render, unchanged bytes).
+   */
+  installRoot?: string | null;
+  /**
+   * Plan-mode preamble block. Defaults to true (block ships).
+   * false (opt-in via `--plan-mode=off`): the "## Plan Mode Safe Operations" +
+   * "## Skill Invocation During Plan Mode" section is dropped from the
+   * preamble. "PLAN MODE EXCEPTION — ALWAYS RUN" markers inside skill bodies
+   * still apply.
+   */
+  planMode?: boolean;
+  /**
+   * Operational self-improvement / automatic learning writes to ~/.gstack.
+   * Defaults to true (sections ship). false (opt-in via
+   * `--operational-learnings=off`): drops "## Operational Self-Improvement",
+   * "{{LEARNINGS_LOG}}" ("## Capture Learnings"), calibration learning nudges,
+   * and plan-discrepancy learnings logging from generated skills and
+   * references/preamble-full.md (#5041).
+   */
+  operationalLearnings?: boolean;
+  /**
+   * Module loadout filter (modules/loadouts.json, gen-skill-docs --loadout/--modules).
+   * Undefined = the default `lean` loadout (<= 350-token hot-path preamble stub);
+   * explicit `--loadout full` sets preambleMode: 'full' for the complete 23.3 KB preamble.
+   */
+  modules?: ModuleFilter;
+  /** Internal generator flag: inline lazy sections for self-contained autoplan sibling copies. */
+  forceInlineSections?: boolean;
+}
+
+/** A resolved loadout: which module ids it leaves out, and which ids can never be left out. */
+export interface ModuleFilter {
+  /** Loadout name, or `adhoc` for a --modules spec. */
+  name: string;
+  excluded: ReadonlySet<string>;
+  pinned: ReadonlySet<string>;
+  /** Unpinned preamble pieces render as if the skill's preamble-tier were at most this. */
+  preambleTierMax?: number;
+  /** 'lean' (default hot-path stub <= 1,400 bytes) or 'full' (explicit opt-in full preamble). */
+  preambleMode?: 'lean' | 'full';
+  /** The model an automatic selection was made for; the start line tells any other model to read fullRoot instead. */
+  boundModel?: string;
+  /** Absolute root of the full install that holds <skill>/SKILL.md. */
+  fullRoot?: string;
 }
 
 /** Resolver function signature. args is populated for parameterized placeholders like {{INVOKE_SKILL:name}}. */

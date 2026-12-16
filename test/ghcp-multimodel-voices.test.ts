@@ -2,11 +2,11 @@
 // voice" on the copilot host via an IN-PLACE resolver-registry intercept (scripts/resolvers/
 // index.ts). Fenced in a fork-only file so it never conflicts with upstream. See ghcp/.
 import { describe, test, expect } from 'bun:test';
+import { RESOLVERS } from '../scripts/resolvers/index';
 
 describe('GHCP multi-model review voices (registry intercept)', () => {
   const { ghcpVoiceFor, GHCP_VOICE_PLACEHOLDERS } = require('../scripts/resolvers/ghcp/multimodel-voices');
   const { REVIEW_VOICES, IMPLEMENTER_MODEL } = require('../scripts/resolvers/ghcp/voices');
-  const { RESOLVERS } = require('../scripts/resolvers/index');
   const { HOST_PATHS } = require('../scripts/resolvers/types');
 
   const ctxFor = (host: string, skillName: string) => ({
@@ -43,6 +43,18 @@ describe('GHCP multi-model review voices (registry intercept)', () => {
     expect(ghcpVoiceFor('ADVERSARIAL_STEP', ctxFor('copilot', 'ship'))).toContain('Step 11');
   });
 
+  test('ADVERSARIAL_STEP preserves native PASS_START token and gstack-review-log persistence for ship and review', () => {
+    const shipOut = RESOLVERS.ADVERSARIAL_STEP(ctxFor('copilot', 'ship'));
+    expect(shipOut).toContain('gstack-review-log --start adversarial-review');
+    expect(shipOut).toContain('"skill":"adversarial-review","via":"ship"');
+    expect(shipOut).toContain('--finish PASS_START');
+
+    const revOut = RESOLVERS.ADVERSARIAL_STEP(ctxFor('copilot', 'review'));
+    expect(revOut).toContain('gstack-review-log --start edge-case-audit');
+    expect(revOut).toContain('"skill":"edge-case-audit"');
+    expect(revOut).toContain('--finish PASS_START');
+  });
+
   test('ghcpVoiceFor returns empty for non-copilot host and unknown keys', () => {
     expect(ghcpVoiceFor('CODEX_SECOND_OPINION', ctxFor('claude', 'review'))).toBe('');
     expect(ghcpVoiceFor('NOT_A_PLACEHOLDER', ctxFor('copilot', 'review'))).toBe('');
@@ -63,8 +75,16 @@ describe('GHCP multi-model review voices (registry intercept)', () => {
     expect(cop).not.toContain('codex exec');
     // claude path must be byte-for-byte the upstream codex flow (no regression, no multi-model leak)
     const cla = render('ADVERSARIAL_STEP', ctxFor('claude', 'review'));
-    expect(cla).toContain('codex exec');
+    expect(cla).toContain('gstack-outside-voice');
     expect(cla).not.toContain('gpt-5.3-codex');
+  });
+
+  test('Autoplan and Spec outside-review sections dispatch inside Copilot without a CLI subprocess', () => {
+    for (const skill of ['autoplan', 'spec']) {
+      const out = RESOLVERS.OUTSIDE_INVOCATION(ctxFor('copilot', skill), [skill]);
+      expect(out).toContain('`task`');
+      expect(out).not.toMatch(/codex exec|gstack-codex-probe|gstack-outside-voice/);
+    }
   });
 });
 
@@ -76,8 +96,7 @@ describe('GHCP copilot adapter (codex-CLI bash → multi-model panel)', () => {
     const input = 'before\n```bash\nTMP=$(mktemp)\ncodex exec "review this" -s read-only\n```\nafter';
     const out = transform(input, copilot);
     expect(out).not.toContain('codex exec');
-    expect(out).toContain('gpt-5.3-codex');
-    expect(out).toContain('native multi-model panel');
+    expect(out).toContain('`rubber-duck` via `task`');
     expect(out).toContain('before');
     expect(out).toContain('after');
   });
@@ -86,7 +105,7 @@ describe('GHCP copilot adapter (codex-CLI bash → multi-model panel)', () => {
     const input = '```bash\ncommand -v codex >/dev/null 2>&1 && echo ok\n```';
     const out = transform(input, copilot);
     expect(out).not.toContain('command -v codex');
-    expect(out).toContain('gpt-5.3-codex');
+    expect(out).toContain('`rubber-duck` via `task`');
   });
 
   test('leaves non-codex bash blocks untouched (byte-identical)', () => {

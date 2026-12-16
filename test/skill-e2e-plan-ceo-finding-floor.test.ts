@@ -1,7 +1,9 @@
 /**
  * /plan-ceo-review AskUserQuestion floor regression (gate, paid, real-PTY).
  *
- * See test/skill-e2e-plan-eng-finding-floor.test.ts for the contract.
+ * Contract: a seeded forcing finding must fire at least one AskUserQuestion
+ * before the review writes its plan or exits plan mode (the /plan-eng-review
+ * floor that first pinned it retired with that skill, GST-1698).
  */
 
 import { test } from 'bun:test';
@@ -20,6 +22,7 @@ describeE2E('/plan-ceo-review AskUserQuestion floor (gate)', () => {
         skillName: 'plan-ceo-review',
         slashCommand: '/plan-ceo-review',
         followUpPrompt: FORCING_FLOOR_CEO,
+        requestedPlanPath: '/tmp/gstack-test-plan-ceo-floor.md',
         // LIVE-REPO CWD: PTY session needs the repo cwd — gstack skill
         // registry + hermetic pre-trusted dir (hermetic-env trustedDirs).
         cwd: process.cwd(),

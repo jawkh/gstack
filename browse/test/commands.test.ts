@@ -13,10 +13,11 @@ import { resolveServerScript } from '../src/cli';
 import { handleReadCommand as _handleReadCommand, parseOutArgs, hasOutArg, resultToString } from '../src/read-commands';
 import { handleWriteCommand as _handleWriteCommand } from '../src/write-commands';
 import { handleMetaCommand } from '../src/meta-commands';
-import { WRITE_COMMANDS, READ_COMMANDS, META_COMMANDS, PAGE_CONTENT_COMMANDS, wrapUntrustedContent } from '../src/commands';
-import { consoleBuffer, networkBuffer, dialogBuffer, addConsoleEntry, addNetworkEntry, addDialogEntry, CircularBuffer } from '../src/buffers';
+import { WRITE_COMMANDS, READ_COMMANDS, META_COMMANDS, PAGE_CONTENT_COMMANDS, isPageContentInvocation, wrapUntrustedContent } from '../src/commands';
+import { consoleBuffer, networkBuffer, dialogBuffer, addConsoleEntry, addNetworkEntry, addDialogEntry, CircularBuffer, formatNetworkLogLine } from '../src/buffers';
 import * as fs from 'fs';
 import { spawn } from 'child_process';
+import { isProcessAlive } from '../src/error-handling';
 import * as path from 'path';
 import * as os from 'os';
 
@@ -274,6 +275,15 @@ describe('Inspection', () => {
   test('js supports await expressions', async () => {
     const result = await handleReadCommand('js', ['await Promise.resolve(42)'], bm);
     expect(result).toBe('42');
+  });
+
+  test('js returns await expression values when strings hold keywords or semicolons', async () => {
+    const result = await handleReadCommand(
+      'js',
+      ["await fetch('/basic.html?for=you;try').then(r => r.status)"],
+      bm,
+    );
+    expect(result).toBe('200');
   });
 
   test('js does not false-positive on await substring', async () => {
@@ -534,7 +544,15 @@ describe('Interaction', () => {
 
   test('scroll works', async () => {
     const result = await handleWriteCommand('scroll', ['footer'], bm);
-    expect(result).toContain('Scrolled');
+    expect(result).toBe('Scrolled footer into view');
+  });
+
+  test('scroll keeps its selector beside --times and --wait', async () => {
+    await handleWriteCommand('goto', [baseUrl + '/basic.html'], bm);
+    expect(await handleWriteCommand('scroll', ['footer', '--times', '2', '--wait', '10'], bm)).toBe('Scrolled 2 times (footer) with 10ms delay');
+    expect(await handleWriteCommand('scroll', ['footer', '--times', '2'], bm)).toBe('Scrolled 2 times (footer) with 1000ms delay');
+    expect(await handleWriteCommand('scroll', ['--times', '2', 'footer'], bm)).toBe('Scrolled 2 times (footer) with 1000ms delay');
+    expect(await handleWriteCommand('scroll', ['--wait', '5', '--times', '2'], bm)).toBe('Scrolled 2 times with 5ms delay');
   });
 
   test('viewport changes size', async () => {
@@ -557,6 +575,49 @@ describe('Interaction', () => {
 
     const val = await handleReadCommand('js', ['document.querySelector("#name").value'], bm);
     expect(val).toBe('John Doe');
+  });
+
+  test('type --selector types into that element, not the focused one (#2936)', async () => {
+    await handleWriteCommand('goto', [baseUrl + '/forms.html'], bm);
+    await handleWriteCommand('click', ['#email'], bm);
+    const result = await handleWriteCommand('type', ['--selector', '#name', 'Jane', 'Roe'], bm);
+    expect(result).toBe('Typed 8 characters into #name');
+    expect(await handleReadCommand('js', ['document.querySelector("#name").value'], bm)).toBe('Jane Roe');
+    expect(await handleReadCommand('js', ['document.querySelector("#email").value'], bm)).toBe('');
+  });
+
+  test('bare type keeps typing selector-looking text literally, with a hint and no refusal', async () => {
+    await handleWriteCommand('goto', [baseUrl + '/forms.html'], bm);
+    await handleWriteCommand('click', ['#bio'], bm);
+    const result = await handleWriteCommand('type', ['#name', 'secret-value'], bm);
+    expect(result).toContain('Typed 18 characters into the focused element');
+    expect(result).toContain("hint: \"#name\" looks like a CSS selector. To type into that element: browse type --selector '#name' <text>");
+    expect(result).not.toContain('secret-value');
+    expect(await handleReadCommand('js', ['document.querySelector("#bio").value'], bm)).toBe('#name secret-value');
+    expect(await handleReadCommand('js', ['document.querySelector("#name").value'], bm)).toBe('');
+  });
+
+  test('prettyscreenshot --hide keeps a trailing image path as the output path (#1419)', async () => {
+    await handleWriteCommand('goto', [baseUrl + '/basic.html'], bm);
+    const out = path.join(os.tmpdir(), `pretty-hide-${process.pid}.png`);
+    fs.rmSync(out, { force: true });
+    try {
+      const result = await handleWriteCommand('prettyscreenshot', ['--hide', '#title', '#content', out], bm);
+      expect(result).toContain(out);
+      expect(fs.existsSync(out)).toBe(true);
+      expect(await handleReadCommand('js', ['getComputedStyle(document.querySelector("#content")).display'], bm)).toBe('none');
+    } finally {
+      fs.rmSync(out, { force: true });
+    }
+  });
+
+  test('type -- types text that starts with -- literally; plain text gets no hint', async () => {
+    await handleWriteCommand('goto', [baseUrl + '/forms.html'], bm);
+    await handleWriteCommand('click', ['#bio'], bm);
+    expect(await handleWriteCommand('type', ['--', '--selector', 'x'], bm)).toBe('Typed 12 characters');
+    expect(await handleReadCommand('js', ['document.querySelector("#bio").value'], bm)).toBe('--selector x');
+    await expect(handleWriteCommand('type', ['--selector'], bm)).rejects.toThrow('Usage: browse type [--selector <sel>] [--] <text>');
+    await expect(handleWriteCommand('type', ['--selector', '#name'], bm)).rejects.toThrow('Usage');
   });
 });
 
@@ -595,6 +656,166 @@ describe('SPA and buffers', () => {
   test('network --clear clears buffer', async () => {
     const result = await handleReadCommand('network', ['--clear'], bm);
     expect(result).toContain('cleared');
+  });
+
+  test('concurrent GET + POST to same URL keep matched status and size in both completion orders', async () => {
+    const fakeBm = new BrowserManager();
+    const listeners: Record<string, Array<(arg: unknown) => void>> = {};
+    const fakePage = {
+      on(event: string, fn: (arg: unknown) => void) {
+        (listeners[event] ||= []).push(fn);
+      },
+      emit(event: string, arg: unknown) {
+        for (const fn of listeners[event] || []) fn(arg);
+      },
+    };
+    const fakeSession = {
+      getPage: () => fakePage,
+      getActiveFrameOrPage: () => fakePage,
+    } as any;
+    (fakeBm as any).pages = new Map([[1, fakePage]]);
+    (fakeBm as any).tabSessions = new Map([[1, fakeSession]]);
+    (fakeBm as any).activeTabId = 1;
+    (fakeBm as unknown as { wirePageEvents: (p: unknown) => void }).wirePageEvents(fakePage);
+
+    const makeReq = (method: string, url: string, responseBodySize: number) => ({
+      method: () => method,
+      url: () => url,
+      isNavigationRequest: () => false,
+      sizes: async () => ({
+        requestBodySize: 0,
+        requestHeadersSize: 0,
+        responseBodySize,
+        responseHeadersSize: 0,
+      }),
+      failure: () => null,
+    });
+    const makeRes = (req: ReturnType<typeof makeReq>, status: number) => ({
+      request: () => req,
+      url: () => req.url(),
+      status: () => status,
+    });
+
+    try {
+      // Order 1: start GET then POST /data; finish GET 200/20B first, then POST 500/33B
+      networkBuffer.clear();
+      const get1 = makeReq('GET', 'https://example.test/data', 20);
+      const post1 = makeReq('POST', 'https://example.test/data', 33);
+      fakePage.emit('request', get1);
+      fakePage.emit('request', post1);
+      fakePage.emit('response', makeRes(get1, 200));
+      fakePage.emit('requestfinished', get1);
+      fakePage.emit('response', makeRes(post1, 500));
+      fakePage.emit('requestfinished', post1);
+      await new Promise(r => setTimeout(r, 20));
+
+      const out1 = await _handleReadCommand('network', [], fakeSession, fakeBm);
+      const lines1 = out1.split('\n');
+      expect(lines1.find(l => l.startsWith('GET https://example.test/data'))).toMatch(/→ 200 \(\d+ms, 20B\)/);
+      expect(lines1.find(l => l.startsWith('POST https://example.test/data'))).toMatch(/→ 500 \(\d+ms, 33B\)/);
+
+      // Order 2: start GET then POST /data; finish POST 500/33B first, then GET 200/20B
+      networkBuffer.clear();
+      const get2 = makeReq('GET', 'https://example.test/data', 20);
+      const post2 = makeReq('POST', 'https://example.test/data', 33);
+      fakePage.emit('request', get2);
+      fakePage.emit('request', post2);
+      fakePage.emit('response', makeRes(post2, 500));
+      fakePage.emit('requestfinished', post2);
+      fakePage.emit('response', makeRes(get2, 200));
+      fakePage.emit('requestfinished', get2);
+      await new Promise(r => setTimeout(r, 20));
+
+      const out2 = await _handleReadCommand('network', [], fakeSession, fakeBm);
+      const lines2 = out2.split('\n');
+      expect(lines2.find(l => l.startsWith('GET https://example.test/data'))).toMatch(/→ 200 \(\d+ms, 20B\)/);
+      expect(lines2.find(l => l.startsWith('POST https://example.test/data'))).toMatch(/→ 500 \(\d+ms, 33B\)/);
+    } finally {
+      networkBuffer.clear();
+    }
+  });
+
+  test('network captures requestfailed and preserves 0B empty body / 0ms duration', async () => {
+    const fakeBm = new BrowserManager();
+    const listeners: Record<string, Array<(arg: unknown) => void>> = {};
+    const fakePage = {
+      on(event: string, fn: (arg: unknown) => void) {
+        (listeners[event] ||= []).push(fn);
+      },
+      emit(event: string, arg: unknown) {
+        for (const fn of listeners[event] || []) fn(arg);
+      },
+    };
+    const fakeSession = {
+      getPage: () => fakePage,
+      getActiveFrameOrPage: () => fakePage,
+    } as any;
+    (fakeBm as any).pages = new Map([[1, fakePage]]);
+    (fakeBm as any).tabSessions = new Map([[1, fakeSession]]);
+    (fakeBm as any).activeTabId = 1;
+    (fakeBm as unknown as { wirePageEvents: (p: unknown) => void }).wirePageEvents(fakePage);
+
+    try {
+      networkBuffer.clear();
+      const failedReq = {
+        method: () => 'POST',
+        url: () => 'https://example.test/fail',
+        isNavigationRequest: () => false,
+        failure: () => ({ errorText: 'net::ERR_CONNECTION_REFUSED' }),
+      };
+      const failedNoReasonReq = {
+        method: () => 'GET',
+        url: () => 'https://example.test/fail-plain',
+        isNavigationRequest: () => false,
+        failure: () => null,
+      };
+      const emptyReq = {
+        method: () => 'DELETE',
+        url: () => 'https://example.test/empty',
+        isNavigationRequest: () => false,
+        sizes: async () => ({
+          requestBodySize: 0,
+          requestHeadersSize: 0,
+          responseBodySize: 0,
+          responseHeadersSize: 0,
+        }),
+        failure: () => null,
+      };
+
+      fakePage.emit('request', failedReq);
+      fakePage.emit('requestfailed', failedReq);
+      fakePage.emit('request', failedNoReasonReq);
+      fakePage.emit('requestfailed', failedNoReasonReq);
+      fakePage.emit('request', emptyReq);
+      fakePage.emit('response', { request: () => emptyReq, url: () => emptyReq.url(), status: () => 204 });
+      fakePage.emit('requestfinished', emptyReq);
+      await new Promise(r => setTimeout(r, 20));
+
+      const out = await _handleReadCommand('network', [], fakeSession, fakeBm);
+      expect(out).not.toContain('pending');
+      expect(out).toMatch(/POST https:\/\/example\.test\/fail → FAILED \(net::ERR_CONNECTION_REFUSED\) \(\d+ms, \?B\)/);
+      expect(out).toMatch(/GET https:\/\/example\.test\/fail-plain → FAILED \(\d+ms, \?B\)/);
+      expect(out).toMatch(/DELETE https:\/\/example\.test\/empty → 204 \(\d+ms, 0B\)/);
+
+      // Direct formatNetworkLogLine check for exact 0ms / 0B preservation
+      expect(formatNetworkLogLine({
+        timestamp: 0,
+        method: 'GET',
+        url: 'https://example.test/zero',
+        status: 204,
+        duration: 0,
+        size: 0,
+      })).toBe('[1970-01-01T00:00:00.000Z] GET https://example.test/zero → 204 (0ms, 0B)');
+      expect(formatNetworkLogLine({
+        timestamp: 0,
+        method: 'POST',
+        url: 'https://example.test/err',
+        duration: 0,
+        failure: 'net::ERR_FAILED',
+      })).toBe('[1970-01-01T00:00:00.000Z] POST https://example.test/err → FAILED (net::ERR_FAILED) (0ms, ?B)');
+    } finally {
+      networkBuffer.clear();
+    }
   });
 });
 
@@ -744,6 +965,30 @@ describe('Visual', () => {
     } catch (err: any) {
       expect(err.message).toContain('all must be numbers');
     }
+  });
+
+  test('screenshot accepts --clip=x,y,w,h and --selector=<css>', async () => {
+    await handleWriteCommand('goto', [baseUrl + '/basic.html'], bm);
+    const p = tmpp(`browse-test-clip-eq-${Date.now()}.png`);
+    try {
+      expect(await handleMetaCommand('screenshot', ['--clip=0,0,10,10', p], bm, async () => {})).toContain('Screenshot saved (clip 0,0,10,10)');
+      const png = fs.readFileSync(p);
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([10, 10]);
+      expect(await handleMetaCommand('screenshot', ['--selector=#title', p], bm, async () => {})).toContain('Screenshot saved (element)');
+    } finally {
+      fs.rmSync(p, { force: true });
+    }
+  });
+
+  test('screenshot --clip= keeps the usage errors and the selector conflict', async () => {
+    await handleWriteCommand('goto', [baseUrl + '/basic.html'], bm);
+    const run = (args: string[]) => handleMetaCommand('screenshot', args, bm, async () => {});
+    await expect(run(['--clip='])).rejects.toThrow('Usage: screenshot --clip x,y,w,h');
+    await expect(run(['--clip=1,2,3'])).rejects.toThrow('all must be numbers');
+    await expect(run(['--selector='])).rejects.toThrow('Usage: screenshot --selector');
+    await expect(run(['--clip=0,0,10,10', '#title'])).rejects.toThrow('Cannot use --clip with a selector/ref');
+    await expect(run(['--selector=#title', '--clip=0,0,10,10'])).rejects.toThrow('Cannot use --clip with a selector/ref');
+    await expect(run(['--viewport=1'])).rejects.toThrow('Unknown screenshot flag');
   });
 
   test('screenshot unknown flag throws', async () => {
@@ -961,13 +1206,20 @@ describe('CLI lifecycle', () => {
       restartedPid = JSON.parse(fs.readFileSync(stateFile, 'utf-8')).pid;
       fs.unlinkSync(stateFile);
     }
+    let daemonSurvivedStop = false;
     if (restartedPid) {
-      try { process.kill(restartedPid, 'SIGTERM'); } catch {}
+      try { process.kill(restartedPid, 'SIGINT'); } catch {}
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && isProcessAlive(restartedPid)) await Bun.sleep(50);
+      daemonSurvivedStop = isProcessAlive(restartedPid);
+      if (daemonSurvivedStop) try { process.kill(restartedPid, 'SIGKILL'); } catch {}
     }
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('Status: healthy');
     expect(result.stderr).toContain('Starting server');
+    expect(restartedPid).toBeGreaterThan(0);
+    expect(daemonSurvivedStop).toBe(false);
   }, 20000);
 });
 
@@ -1757,6 +2009,294 @@ describe('Console --errors', () => {
     expect(result).toContain('all messages test');
 
     consoleBuffer.clear();
+  });
+
+  test('pageerror events are captured into console and console --errors (real browser + wired events)', async () => {
+    consoleBuffer.clear();
+    try {
+      await handleWriteCommand('goto', [baseUrl + '/basic.html'], bm);
+      // Trigger both a real uncaught exception and an unhandled rejection in the page
+      await handleReadCommand('js', [
+        'setTimeout(() => { throw new Error("uncaught-pageerror-boom"); }, 10); Promise.reject(new Error("unhandled-rejection-boom")); "armed"',
+      ], bm);
+      await new Promise(r => setTimeout(r, 100));
+
+      const errors = await handleReadCommand('console', ['--errors'], bm);
+      expect(errors).toContain('[pageerror]');
+      expect(errors).toContain('uncaught-pageerror-boom');
+      expect(errors).toContain('unhandled-rejection-boom');
+    } finally {
+      consoleBuffer.clear();
+    }
+  });
+
+  test('console/network/dialog default to active tab + untagged with other-tabs footer, --all-tabs, and tab-scoped --clear', async () => {
+    const fakeBm = new BrowserManager();
+    const makeFakePage = () => {
+      const listeners: Record<string, Array<(arg: unknown) => void>> = {};
+      return {
+        on(event: string, fn: (arg: unknown) => void) {
+          (listeners[event] ||= []).push(fn);
+        },
+        emit(event: string, arg: unknown) {
+          for (const fn of listeners[event] || []) fn(arg);
+        },
+      };
+    };
+    const pageA = makeFakePage();
+    const pageB = makeFakePage();
+    const sessionA = { getPage: () => pageA, getActiveFrameOrPage: () => pageA } as any;
+    const sessionB = { getPage: () => pageB, getActiveFrameOrPage: () => pageB } as any;
+    (fakeBm as any).pages = new Map([[1, pageA], [2, pageB]]);
+    (fakeBm as any).tabSessions = new Map([[1, sessionA], [2, sessionB]]);
+    (fakeBm as any).activeTabId = 2;
+    const wire = (fakeBm as unknown as { wirePageEvents: (p: unknown) => void }).wirePageEvents.bind(fakeBm);
+    wire(pageA);
+    wire(pageB);
+
+    consoleBuffer.clear();
+    networkBuffer.clear();
+    dialogBuffer.clear();
+    try {
+      // Tab 1 (background / popup) emits a pageerror, console log, network request, and dialog
+      pageA.emit('pageerror', new ReferenceError('popup-crash'));
+      pageA.emit('console', { type: () => 'log', text: () => 'tab1-info' });
+      const reqA = { method: () => 'GET', url: () => 'https://example.test/tab1', isNavigationRequest: () => false };
+      pageA.emit('request', reqA);
+      pageA.emit('response', { request: () => reqA, url: () => reqA.url(), status: () => 200 });
+      pageA.emit('dialog', {
+        type: () => 'alert',
+        message: () => 'tab1-alert',
+        defaultValue: () => '',
+        accept: async () => {},
+        dismiss: async () => {},
+      });
+
+      // Tab 2 (active) is clean of errors — popup crash on Tab 1 must NOT leak as Tab 2's error,
+      // but MUST remain visible via the compact footer!
+      const cleanTabB = await _handleReadCommand('console', ['--errors'], sessionB, fakeBm);
+      expect(cleanTabB).toBe('(no console errors)\n1 entry on other tabs; pass --all-tabs');
+
+      // --errors --all-tabs (and reversed flag order --all-tabs --errors) reveals Tab 1's pageerror
+      const allErrs1 = await _handleReadCommand('console', ['--errors', '--all-tabs'], sessionB, fakeBm);
+      const allErrs2 = await _handleReadCommand('console', ['--all-tabs', '--errors'], sessionB, fakeBm);
+      expect(allErrs1).toContain('[pageerror] ReferenceError: popup-crash');
+      expect(allErrs1).not.toContain('tab1-info');
+      expect(allErrs1).not.toContain('on other tabs');
+      expect(allErrs2).toBe(allErrs1);
+
+      // Add a Tab 2 entry + an untagged entry -> default read shows active tab + untagged + footer
+      pageB.emit('console', { type: () => 'error', text: () => 'tab2-err' });
+      addConsoleEntry({ timestamp: Date.now(), level: 'warning', text: 'untagged-warn' });
+
+      const tabBDefault = await _handleReadCommand('console', [], sessionB, fakeBm);
+      expect(tabBDefault).toContain('tab2-err');
+      expect(tabBDefault).toContain('untagged-warn');
+      expect(tabBDefault).not.toContain('popup-crash');
+      expect(tabBDefault).toContain('2 entries on other tabs; pass --all-tabs');
+
+      // Tab-scoped --clear on Tab 2 removes Tab 2 + untagged while preserving Tab 1
+      expect(await _handleReadCommand('console', ['--clear'], sessionB, fakeBm)).toBe('Console buffer cleared.');
+      const tabBAfterClear = await _handleReadCommand('console', [], sessionB, fakeBm);
+      expect(tabBAfterClear).toBe('(no console messages)\n2 entries on other tabs; pass --all-tabs');
+      const tabAStillHas = await _handleReadCommand('console', [], sessionA, fakeBm);
+      expect(tabAStillHas).toContain('popup-crash');
+      expect(tabAStillHas).toContain('tab1-info');
+      expect(tabAStillHas).not.toContain('on other tabs');
+
+      // When other tab has ONLY console.log (no errors), console --errors omits false-alarm footer
+      consoleBuffer.clear();
+      pageA.emit('console', { type: () => 'log', text: () => 'harmless-log-on-tab1' });
+      expect(await _handleReadCommand('console', ['--errors'], sessionB, fakeBm)).toBe('(no console errors)');
+
+      // --clear --all-tabs clears every tab
+      expect(await _handleReadCommand('console', ['--clear', '--all-tabs'], sessionB, fakeBm)).toBe('Console buffer cleared.');
+      expect(consoleBuffer.length).toBe(0);
+
+      // Network & dialog tab scoping + untagged + footer + tab-scoped clear + --all-tabs
+      const reqB = { method: () => 'POST', url: () => 'https://example.test/tab2', isNavigationRequest: () => false };
+      pageB.emit('request', reqB);
+      addNetworkEntry({ timestamp: Date.now(), method: 'GET', url: 'https://example.test/untagged', status: 200, duration: 1, size: 5 });
+
+      const netB = await _handleReadCommand('network', [], sessionB, fakeBm);
+      expect(netB).toContain('https://example.test/tab2');
+      expect(netB).toContain('https://example.test/untagged');
+      expect(netB).not.toContain('https://example.test/tab1');
+      expect(netB).toContain('1 entry on other tabs; pass --all-tabs');
+
+      const netAll = await _handleReadCommand('network', ['--all-tabs'], sessionB, fakeBm);
+      expect(netAll).toContain('https://example.test/tab1');
+      expect(netAll).toContain('https://example.test/tab2');
+      expect(netAll).not.toContain('on other tabs');
+
+      expect(await _handleReadCommand('network', ['--clear'], sessionB, fakeBm)).toBe('Network buffer cleared.');
+      expect(await _handleReadCommand('network', [], sessionA, fakeBm)).toContain('https://example.test/tab1');
+      expect(await _handleReadCommand('network', ['--all-tabs', '--clear'], sessionB, fakeBm)).toBe('Network buffer cleared.');
+      expect(networkBuffer.length).toBe(0);
+
+      // Dialog tab scoping
+      addDialogEntry({ timestamp: Date.now(), type: 'confirm', message: 'untagged-dialog', action: 'accepted' });
+      const dlgB = await _handleReadCommand('dialog', [], sessionB, fakeBm);
+      expect(dlgB).toContain('untagged-dialog');
+      expect(dlgB).not.toContain('tab1-alert');
+      expect(dlgB).toContain('1 entry on other tabs; pass --all-tabs');
+      expect(await _handleReadCommand('dialog', ['--all-tabs'], sessionB, fakeBm)).toContain('tab1-alert');
+
+      expect(await _handleReadCommand('dialog', ['--clear'], sessionB, fakeBm)).toBe('Dialog buffer cleared.');
+      expect(await _handleReadCommand('dialog', [], sessionA, fakeBm)).toContain('tab1-alert');
+      expect(await _handleReadCommand('dialog', ['--clear', '--all-tabs'], sessionB, fakeBm)).toBe('Dialog buffer cleared.');
+      expect(dialogBuffer.length).toBe(0);
+    } finally {
+      consoleBuffer.clear();
+      networkBuffer.clear();
+      dialogBuffer.clear();
+    }
+  });
+
+  test('CircularBuffer.since() avoids re-flushing already-flushed entries after tab-scoped deleteWhere()', () => {
+    const buf = new CircularBuffer<{ tabId: number; id: number }>(4);
+    buf.push({ tabId: 1, id: 1 });
+    const flushed = buf.totalAdded;
+    expect(buf.since(0)).toEqual([{ tabId: 1, id: 1 }]);
+    expect(buf.since(flushed)).toEqual([]);
+
+    // Tab 2 adds an entry and clears its own tab before the next flush tick
+    buf.push({ tabId: 2, id: 2 });
+    expect(buf.deleteWhere(e => e.tabId === 2)).toBe(1);
+    expect(buf.since(flushed)).toEqual([]);
+
+    // Next flush advances cursor; subsequent tab 1 push flushes only the new entry
+    const flushed2 = buf.totalAdded;
+    buf.push({ tabId: 1, id: 3 });
+    expect(buf.since(flushed2)).toEqual([{ tabId: 1, id: 3 }]);
+
+    // Wrap-around past capacity returns only retained entries after cursor in insertion order
+    buf.push({ tabId: 1, id: 4 });
+    buf.push({ tabId: 1, id: 5 });
+    buf.push({ tabId: 1, id: 6 });
+    expect(buf.since(flushed2).map(e => e.id)).toEqual([3, 4, 5, 6]);
+  });
+
+  test('non-leading --capture/--export stay wrapped as page content and fall through to network output', async () => {
+    networkBuffer.clear();
+    try {
+      const fakePage = { url: () => 'http://example.test/' } as any;
+      const session = { getPage: () => fakePage, getActiveFrameOrPage: () => fakePage } as any;
+      const fakeBm = { getTabIdForPage: () => 1 } as any;
+      addNetworkEntry({ timestamp: Date.now(), method: 'GET', url: 'http://example.test/secret-url', status: 200, duration: 5, size: 12, tabId: 1 });
+
+      const nonLeadingCapture = ['--all-tabs', '--capture', 'stop'];
+      expect(isPageContentInvocation('network', nonLeadingCapture)).toBe(true);
+      const out = await _handleReadCommand('network', nonLeadingCapture, session, fakeBm);
+      expect(out).toContain('http://example.test/secret-url');
+
+      expect(isPageContentInvocation('network', ['--bodies', '--export', '/tmp/ignored.json'])).toBe(true);
+      expect(isPageContentInvocation('network', ['--capture', 'stop'])).toBe(false);
+      expect(isPageContentInvocation('network', ['--export', '/tmp/out.json'])).toBe(false);
+    } finally {
+      networkBuffer.clear();
+    }
+  });
+
+  test('network --capture --filter "--clear" and --export --clear do not wipe networkBuffer', async () => {
+    networkBuffer.clear();
+    try {
+      const listeners: any[] = [];
+      const fakePage = {
+        url: () => 'http://example.test/',
+        on: (_ev: string, fn: any) => listeners.push(fn),
+        removeListener: () => {},
+      } as any;
+      const session = { getPage: () => fakePage, getActiveFrameOrPage: () => fakePage } as any;
+      const fakeBm = { getPage: () => fakePage, getTabIdForPage: () => 1 } as any;
+      addNetworkEntry({ timestamp: Date.now(), method: 'GET', url: 'http://example.test/keep-me', status: 200, duration: 5, size: 12, tabId: 1 });
+
+      const startOut = await _handleReadCommand('network', ['--capture', '--filter', '--clear'], session, fakeBm);
+      expect(startOut).toContain('Network capture started');
+      expect(startOut).toContain('filter: --clear');
+      expect(networkBuffer.length).toBe(1);
+      await _handleReadCommand('network', ['--capture', 'stop'], session, fakeBm);
+
+      const literalClearExport = path.resolve('--clear');
+      try {
+        const exportOut = await _handleReadCommand('network', ['--export', '--clear'], session, fakeBm);
+        expect(exportOut).toContain('Exported');
+      } finally {
+        try { fs.unlinkSync(literalClearExport); } catch {}
+      }
+      expect(networkBuffer.length).toBe(1);
+      expect(networkBuffer.toArray()[0]!.url).toBe('http://example.test/keep-me');
+    } finally {
+      try {
+        const noopPage = { removeListener: () => {} } as any;
+        await _handleReadCommand('network', ['--capture', 'stop'], { getPage: () => noopPage, getActiveFrameOrPage: () => noopPage } as any, { getPage: () => noopPage } as any);
+      } catch {}
+      networkBuffer.clear();
+    }
+  });
+
+  test('headed resetViewport tags replacement-page navigation events with the original tabId', async () => {
+    consoleBuffer.clear();
+    networkBuffer.clear();
+    const bmHeaded = new BrowserManager();
+    const handlers = new Map<string, (...args: any[]) => void>();
+    let replacementPage: any;
+    const pinnedPage = {
+      url: () => 'http://example.test/original',
+      close: async () => {},
+      on: () => {},
+    } as any;
+    const otherPage = {
+      url: () => 'http://example.test/other',
+      close: async () => {},
+      on: () => {},
+    } as any;
+    replacementPage = {
+      url: () => 'http://example.test/original',
+      on: (ev: string, fn: (...args: any[]) => void) => { handlers.set(ev, fn); },
+      goto: async () => {
+        handlers.get('console')?.({ type: () => 'error', text: () => 'reset-viewport-startup-err' });
+      },
+      bringToFront: async () => {},
+      close: async () => {},
+    };
+    const fakeContext = {
+      newPage: async () => {
+        // Simulate context.on('page') assigning a temporary listenerId and wiring page events
+        const tempId = 99;
+        (bmHeaded as any).pages.set(tempId, replacementPage);
+        (bmHeaded as any).tabSessions.set(tempId, { getLoadedHtml: () => null });
+        (bmHeaded as any).wirePageEvents(replacementPage);
+        return replacementPage;
+      },
+    };
+    (bmHeaded as any).connectionMode = 'headed';
+    (bmHeaded as any).context = fakeContext;
+    (bmHeaded as any).pages.set(1, pinnedPage);
+    (bmHeaded as any).pages.set(2, otherPage);
+    (bmHeaded as any).tabSessions.set(1, { page: pinnedPage, getPage: () => pinnedPage, getLoadedHtml: () => null });
+    (bmHeaded as any).tabSessions.set(2, { page: otherPage, getPage: () => otherPage, getLoadedHtml: () => null });
+    (bmHeaded as any).activeTabId = 1;
+
+    try {
+      await bmHeaded.resetViewport();
+      const entries = consoleBuffer.toArray();
+      const startup = entries.find(e => e.text === 'reset-viewport-startup-err');
+      expect(startup).toBeDefined();
+      expect(startup!.tabId).toBe(1);
+
+      // Tab 2 should NOT see tab 1's resetViewport startup error, and tab 2 --clear must NOT erase it
+      const session2 = { getPage: () => otherPage, getActiveFrameOrPage: () => otherPage } as any;
+      const tab2Out = await _handleReadCommand('console', [], session2, bmHeaded);
+      expect(tab2Out).not.toContain('reset-viewport-startup-err');
+      expect(tab2Out).toContain('1 entry on other tabs; pass --all-tabs');
+      await _handleReadCommand('console', ['--clear'], session2, bmHeaded);
+      const session1 = { getPage: () => replacementPage, getActiveFrameOrPage: () => replacementPage } as any;
+      expect(await _handleReadCommand('console', [], session1, bmHeaded)).toContain('reset-viewport-startup-err');
+    } finally {
+      consoleBuffer.clear();
+      networkBuffer.clear();
+    }
   });
 });
 
@@ -2562,6 +3102,65 @@ describe('viewport --scale', () => {
       expect(true).toBe(false);
     } catch (err: any) {
       expect(err.message).toMatch(/Usage: browse viewport/);
+    }
+  });
+});
+
+describe('viewport auto (unpin a pinned size)', () => {
+  test('headless: viewport 375x812 then auto returns to the 1280x720 default', async () => {
+    await handleWriteCommand('goto', [baseUrl + '/basic.html'], bm);
+    await handleWriteCommand('viewport', ['375x812'], bm);
+    expect(await handleWriteCommand('viewport', ['auto'], bm)).toBe('Viewport reset to default 1280x720');
+    expect(bm.getPage().viewportSize()).toEqual({ width: 1280, height: 720 });
+    expect(await bm.getPage().evaluate(() => window.innerWidth)).toBe(1280);
+    expect(bm.getCurrentViewport()).toEqual({ width: 1280, height: 720 });
+  });
+
+  test('reset and unpin are aliases', async () => {
+    for (const alias of ['reset', 'unpin']) {
+      await handleWriteCommand('viewport', ['400x300'], bm);
+      await handleWriteCommand('viewport', [alias], bm);
+      expect(bm.getPage().viewportSize()).toEqual({ width: 1280, height: 720 });
+    }
+  });
+
+  test('auto rejects --scale', async () => {
+    await expect(handleWriteCommand('viewport', ['auto', '--scale', '2'], bm)).rejects.toThrow(/cannot be combined/);
+  });
+
+  test('handler reports which reset the manager performed', async () => {
+    for (const [mode, expected] of [['window', /follows the browser window/], ['default', /default 1280x720/]] as const) {
+      const fakeBm = { resetViewport: async () => mode } as unknown as BrowserManager;
+      expect(await _handleWriteCommand('viewport', ['auto'], bm.getActiveSession(), fakeBm)).toMatch(expected);
+    }
+  });
+
+  test('headed: auto replaces the pinned page with a window-following one in the same tab', async () => {
+    const context = await (bm as any).browser.newContext({ viewport: null });
+    const headed = new BrowserManager();
+    Object.assign(headed as any, { connectionMode: 'headed', context });
+    try {
+      const tabId = await headed.newTab(baseUrl + '/basic.html');
+      await handleWriteCommand('viewport', ['600x400'], headed);
+      const pinned = headed.getPage();
+      expect(pinned.viewportSize()).toEqual({ width: 600, height: 400 });
+
+      expect(await handleWriteCommand('viewport', ['auto'], headed)).toMatch(/follows the browser window/);
+      const fresh = headed.getPage();
+      expect(fresh).not.toBe(pinned);
+      expect(pinned.isClosed()).toBe(true);
+      expect(fresh.viewportSize()).toBeNull();
+      expect(fresh.url()).toBe(baseUrl + '/basic.html');
+      expect(headed.getActiveTabId()).toBe(tabId);
+      expect(headed.getTabCount()).toBe(1);
+
+      await headed.getActiveSession().setTabContent('<p id="kept">kept</p>');
+      await handleWriteCommand('viewport', ['500x300'], headed);
+      await handleWriteCommand('viewport', ['auto'], headed);
+      expect(await headed.getPage().textContent('#kept')).toBe('kept');
+      expect(headed.getPage().viewportSize()).toBeNull();
+    } finally {
+      await context.close();
     }
   });
 });

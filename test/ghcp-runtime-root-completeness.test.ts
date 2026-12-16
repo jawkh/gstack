@@ -82,9 +82,9 @@ describe('GHCP runtime root completeness', () => {
     const end = setup.indexOf('\nlink_copilot_skill_dirs()', start);
     const fn = setup.slice(start, end > start ? end : undefined);
 
-    for (const dir of importedTopLevelDirs().keys()) {
-      expect(fn).toContain(`_link_or_copy "$gstack_dir/${dir}" "$copilot_gstack/${dir}"`);
-    }
+    const linkedAssets = fn.match(/for asset in ([^;]+); do/)?.[1]?.split(/\s+/) ?? [];
+    expect(fn).toContain('_link_or_copy "$gstack_dir/$asset" "$copilot_gstack/$asset"');
+    expect(linkedAssets).toEqual(expect.arrayContaining([...importedTopLevelDirs().keys()]));
   });
 
   test('the lib modules those scripts import actually exist in the source tree', () => {

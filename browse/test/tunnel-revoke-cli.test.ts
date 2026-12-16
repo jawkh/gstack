@@ -19,7 +19,6 @@
 import { describe, test, expect } from 'bun:test';
 import { spawn } from 'child_process';
 import * as fs from 'fs';
-import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -47,19 +46,10 @@ function baseEnv(stateFile: string): Record<string, string> {
   return env;
 }
 
-/** Grab a port that is definitely closed (bind, read, release). */
-async function closedPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') { reject(new Error('bad address')); return; }
-      const port = addr.port;
-      srv.close(() => resolve(port));
-    });
-  });
-}
+// Reserved privileged port (<1024) never handed out by OS bind(0) ephemeral
+// pools. Binding and releasing port 0 races concurrent test workers whose own
+// bind(0) can immediately reuse the released port and absorb our /health probe.
+const UNREACHABLE_LOOPBACK_PORT = 1;
 
 function writeStateFile(stateFile: string, pid: number, port: number): void {
   fs.writeFileSync(stateFile, JSON.stringify({
@@ -191,7 +181,7 @@ describe('tunnel against no daemon (#2254 — never boot one)', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browse-tunnel-stale-'));
     const stateFile = path.join(tmpDir, 'browse.json');
     try {
-      writeStateFile(stateFile, 2147483646, await closedPort());
+      writeStateFile(stateFile, 2147483646, UNREACHABLE_LOOPBACK_PORT);
       const before = fs.readFileSync(stateFile, 'utf-8');
       const result = await runCli(['tunnel', 'agents'], baseEnv(stateFile));
       expect(result.code).toBe(0);
@@ -207,29 +197,47 @@ describe('tunnel against a live daemon (HTTP only, no browser)', () => {
   test('pair → connect → revoke: verified gone, token 401s; agents lists pending keys', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browse-tunnel-live-'));
     const stateFile = path.join(tmpDir, 'browse.json');
-    const port = 20000 + Math.floor(Math.random() * 20000);
     const daemon = Bun.spawn(['bun', 'run', SERVER_ENTRY], {
       cwd: ROOT,
       env: {
         ...process.env,
         BROWSE_HEADLESS_SKIP: '1',
-        BROWSE_PORT: String(port),
+        BROWSE_PORT: '0', // Use the daemon's checked allocator, then discover its actual port below.
         BROWSE_STATE_FILE: stateFile,
         BROWSE_PARENT_PID: '0',
         BROWSE_IDLE_TIMEOUT: '600000',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const baseUrl = `http://127.0.0.1:${port}`;
+    let stdout = ''; let stderr = '';
+    const stdoutDrained = new Response(daemon.stdout).text().then(text => { stdout = text; });
+    const stderrDrained = new Response(daemon.stderr).text().then(text => { stderr = text; });
+    let baseUrl = '';
+    let lastReadinessError = '';
     try {
       const deadline = Date.now() + 15_000;
       let ready = false;
       while (Date.now() < deadline && !ready) {
+        if (daemon.exitCode !== null) break;
         try {
+          // State is written after the listener binds. A random guessed port
+          // can collide with another test, or probe an unrelated live daemon.
+          const state = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
+          if (state.pid !== daemon.pid || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535) {
+            throw new Error('State does not identify this test daemon');
+          }
+          baseUrl = `http://127.0.0.1:${state.port}`;
           const resp = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1000) });
           ready = resp.ok;
-        } catch { /* not ready yet */ }
+          await resp.arrayBuffer();
+        } catch (error) { lastReadinessError = String(error); }
         if (!ready) await new Promise(r => setTimeout(r, 200));
+      }
+      if (!ready) {
+        const startupErrorPath = path.join(tmpDir, 'browse-startup-error.log');
+        const startupError = fs.existsSync(startupErrorPath) ? fs.readFileSync(startupErrorPath, 'utf-8') : '';
+        if (daemon.exitCode !== null) await Promise.all([stdoutDrained, stderrDrained]);
+        expect(ready, `Daemon readiness failed (exit=${daemon.exitCode}): ${lastReadinessError}\n${startupError}\n${stderr}\n${stdout}`).toBe(true);
       }
       expect(ready).toBe(true);
       const rootToken = (JSON.parse(fs.readFileSync(stateFile, 'utf-8')) as { token: string }).token;
@@ -294,6 +302,8 @@ describe('tunnel against a live daemon (HTTP only, no browser)', () => {
       expect(padRevoke.stdout).toContain('Verified: not in the active agent list.');
     } finally {
       try { daemon.kill('SIGKILL'); } catch { /* already gone */ }
+      await daemon.exited;
+      await Promise.all([stdoutDrained, stderrDrained]);
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 60_000);
@@ -424,7 +434,7 @@ describe('tunnel against a lying or unreachable daemon (stub harness)', () => {
     try {
       // Alive pid (this test process) is what routes to the fetch-failure
       // branch; a dead pid + dead port would be the exit-0 "no daemon" path.
-      writeStateFile(stateFile, process.pid, await closedPort());
+      writeStateFile(stateFile, process.pid, UNREACHABLE_LOOPBACK_PORT);
       const result = await runCli(['tunnel', 'revoke', 'anyone'], baseEnv(stateFile));
       expect(result.code).toBe(1);
       expect(result.stderr).toContain('Could not reach daemon');

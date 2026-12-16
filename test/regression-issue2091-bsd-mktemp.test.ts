@@ -98,7 +98,7 @@ describe('#2091/#2370 bug 1: every mktemp template is BSD-safe (X placeholder at
     expect(withMktemp.length).toBeGreaterThanOrEqual(5);
     expect(withMktemp).toContain(path.join(ROOT, 'codex', 'sections', 'review-mode.md.tmpl'));
     expect(withMktemp).toContain(path.join(ROOT, 'codex', 'sections', 'consult-mode.md.tmpl'));
-    expect(withMktemp).toContain(path.join(ROOT, 'scripts', 'resolvers', 'review.ts'));
+    expect(withMktemp).toContain(path.join(ROOT, 'scripts', 'resolvers', 'outside-voice-steps.ts'));
   });
 
   test('no .tmpl, SKILL.md, or resolver carries a suffix after the X-run', () => {
@@ -138,6 +138,7 @@ function tmpRoot(env: Record<string, string | undefined>): string {
   const result = spawnSync('bash', [PATHS_BIN], {
     env: { PATH: process.env.PATH, USERPROFILE: '', ...env } as Record<string, string>,
     encoding: 'utf-8',
+    timeout: 30_000,
   });
   if (result.status !== 0) {
     throw new Error(`gstack-paths failed (status ${result.status}): ${result.stderr}`);

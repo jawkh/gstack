@@ -1,4 +1,9 @@
-import type { ProviderAdapter, RunOpts, RunResult, AvailabilityCheck } from './types';
+import {
+  type ProviderAdapter,
+  type RunOpts,
+  type RunResult,
+  type AvailabilityCheck,
+} from './types';
 import { estimateCostUsd } from '../pricing';
 import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
@@ -62,6 +67,9 @@ export function parseGeminiStreamJson(raw: string): GeminiStreamParse {
   return { output, tokens: { input, output: out }, toolCalls, modelUsed };
 }
 
+/** The model a run is labelled and priced as when the Gemini CLI reports none (its own default is not passed to us). */
+export const GEMINI_UNREPORTED_MODEL = 'gemini-4-argon';
+
 /**
  * Map a raw stream-json dump to a RunResult, including the empty-success
  * hardening from #2159. Exported so adapter e2e can exercise the full
@@ -72,7 +80,7 @@ export function resultFromGeminiStream(
   opts: { model?: string; durationMs?: number } = {},
 ): RunResult {
   const parsed = parseGeminiStreamJson(raw);
-  const modelUsed = parsed.modelUsed || opts.model || 'gemini-2.5-pro';
+  const modelUsed = parsed.modelUsed || opts.model || GEMINI_UNREPORTED_MODEL;
   const durationMs = opts.durationMs ?? 0;
   if (!parsed.output.trim()) {
     return {
@@ -96,9 +104,10 @@ export function resultFromGeminiStream(
 /**
  * Gemini adapter — wraps the `gemini` CLI.
  *
- * Auth: GEMINI_API_KEY / GOOGLE_API_KEY (preferred), or ~/.gemini oauth.
- *   Personal OAuth free-tier is no longer supported by gemini CLI — use an
- *   AI Studio API key. Antigravity is a separate product/quota path.
+ * Auth: GEMINI_API_KEY / GOOGLE_API_KEY. Stored ~/.gemini OAuth alone is
+ *   reported as not ready: personal OAuth free-tier is no longer supported by
+ *   gemini CLI — use an AI Studio API key. Antigravity is a separate
+ *   product/quota path.
  *
  * Headless flags always passed:
  *   --output-format stream-json  — NDJSON events (message/tool_use/result)
@@ -120,17 +129,15 @@ export class GeminiAdapter implements ProviderAdapter {
     const legacyCfgDir = path.join(os.homedir(), '.config', 'gemini');
     const newCfgDir = path.join(os.homedir(), '.gemini');
     const newOauth = path.join(newCfgDir, 'oauth_creds.json');
-    const hasCfg = fs.existsSync(legacyCfgDir) || fs.existsSync(newOauth);
     // CLI accepts either name; Google AI Studio keys are usually GEMINI_API_KEY.
-    const hasKey = !!(process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY);
-    if (!hasCfg && !hasKey) {
-      return {
-        ok: false,
-        reason:
-          'No Gemini auth found. Export GEMINI_API_KEY (or GOOGLE_API_KEY) from https://aistudio.google.com/app/apikey — personal OAuth free-tier is no longer supported by gemini CLI.',
-      };
-    }
-    return { ok: true };
+    if (process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY) return { ok: true };
+    const hasOauth = fs.existsSync(legacyCfgDir) || fs.existsSync(newOauth);
+    return {
+      ok: false,
+      reason: hasOauth
+        ? 'Only stored Gemini OAuth found; personal OAuth free-tier is no longer supported by gemini CLI and headless runs can fail. Export GEMINI_API_KEY (or GOOGLE_API_KEY) from https://aistudio.google.com/app/apikey.'
+        : 'No Gemini auth found. Export GEMINI_API_KEY (or GOOGLE_API_KEY) from https://aistudio.google.com/app/apikey — personal OAuth free-tier is no longer supported by gemini CLI.',
+    };
   }
 
   async run(opts: RunOpts): Promise<RunResult> {
@@ -138,23 +145,13 @@ export class GeminiAdapter implements ProviderAdapter {
     // Default to --yolo (non-interactive) and stream-json output so we can parse
     // tokens + tool calls. Callers can override via extraArgs. (--skip-trust was
     // removed in gemini-cli 0.34; passing it errors at argv parse.)
-    const args = ['-p', opts.prompt, '--output-format', 'stream-json', '--yolo'];
-    if (opts.model) args.push('--model', opts.model);
-    if (opts.extraArgs) args.push(...opts.extraArgs);
-
     try {
-      const out = execFileSync('gemini', args, {
+      const out = execFileSync('gemini', geminiExecArgs(opts), {
         cwd: opts.workdir,
         timeout: opts.timeoutMs,
         encoding: 'utf-8',
         maxBuffer: 32 * 1024 * 1024,
-        env: {
-          ...process.env,
-          // Prefer GEMINI_API_KEY when only that is set (CLI reads both).
-          ...(process.env.GEMINI_API_KEY && !process.env.GOOGLE_API_KEY
-            ? { GOOGLE_API_KEY: process.env.GEMINI_API_KEY }
-            : {}),
-        },
+        env: geminiExecEnvironment(process.env),
       });
       return resultFromGeminiStream(out, { model: opts.model, durationMs: Date.now() - start });
     } catch (err: unknown) {
@@ -175,7 +172,7 @@ export class GeminiAdapter implements ProviderAdapter {
   }
 
   estimateCost(tokens: { input: number; output: number; cached?: number }, model?: string): number {
-    return estimateCostUsd(tokens, model ?? 'gemini-2.5-pro');
+    return estimateCostUsd(tokens, model ?? GEMINI_UNREPORTED_MODEL);
   }
 
   private emptyResult(durationMs: number, error: RunResult['error'], model?: string): RunResult {
@@ -184,8 +181,22 @@ export class GeminiAdapter implements ProviderAdapter {
       tokens: { input: 0, output: 0 },
       durationMs,
       toolCalls: 0,
-      modelUsed: model ?? 'gemini-2.5-pro',
+      modelUsed: model ?? GEMINI_UNREPORTED_MODEL,
       error,
     };
   }
+}
+
+export function geminiExecArgs(opts: RunOpts): string[] {
+  const args = ['-p', opts.prompt, '--output-format', 'stream-json', '--yolo'];
+  if (opts.model) args.push('--model', opts.model);
+  if (opts.extraArgs) args.push(...opts.extraArgs);
+  return args;
+}
+
+export function geminiExecEnvironment(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env = { ...source } as Record<string, string>;
+  // Prefer GEMINI_API_KEY when only that is set (CLI reads both).
+  if (env.GEMINI_API_KEY && !env.GOOGLE_API_KEY) env.GOOGLE_API_KEY = env.GEMINI_API_KEY;
+  return env;
 }

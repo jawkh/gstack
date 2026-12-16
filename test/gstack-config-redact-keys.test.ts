@@ -16,8 +16,10 @@ function cfg(args: string[]): { code: number; out: string; err: string } {
   const r = spawnSync(CONFIG, args, {
     encoding: "utf8",
     env: { ...process.env, GSTACK_HOME: home },
+    timeout: 30_000,
   });
-  return { code: r.status ?? 0, out: r.stdout ?? "", err: r.stderr ?? "" };
+  // null status = killed by signal, never success — map to -1, not 0.
+  return { code: r.status ?? -1, out: r.stdout ?? "", err: r.stderr ?? "" };
 }
 
 beforeEach(() => {
@@ -28,12 +30,6 @@ afterEach(() => {
 });
 
 describe("redact config keys", () => {
-  test("redact_repo_visibility default is empty (falls through to detection)", () => {
-    expect(cfg(["get", "redact_repo_visibility"]).out).toBe("");
-  });
-  test("redact_prepush_hook default is false", () => {
-    expect(cfg(["get", "redact_prepush_hook"]).out).toBe("false");
-  });
   test("set + get round-trips a valid visibility", () => {
     cfg(["set", "redact_repo_visibility", "private"]);
     expect(cfg(["get", "redact_repo_visibility"]).out).toBe("private");

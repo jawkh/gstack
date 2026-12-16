@@ -9,6 +9,8 @@ import {
   outermostProjectRoot,
   resolveSlug,
   NEEDS_NATIVE_SLUG_ON_WINDOWS,
+  slugCacheFile,
+  readVersionedSlugCache,
 } from "../lib/bin-context";
 
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -62,17 +64,24 @@ describe("native slug fallback mirrors bin/gstack-slug", () => {
     expect(slugFromEnvironment(path.join(tmp, "home"), cwd)).toBe("cached-wins");
   });
 
-  test("step 2: derives owner-repo from the git remote, https and ssh alike", () => {
-    for (const [url, want] of [
-      ["https://github.com/acme/Widget.git", "acme-Widget"],
-      ["git@github.com:acme/Widget.git", "acme-Widget"],
-      ["https://gitlab.com/acme/Widget", "acme-Widget"],
-    ] as const) {
+  test("step 2: derives owner-repo from the git remote, https and ssh alike, isolating cross-host collisions", () => {
+    // Same canonical remote (https + ssh on github.com) shares one bucket.
+    for (const url of [
+      "https://github.com/acme/Widget.git",
+      "git@github.com:acme/Widget.git",
+    ]) {
       const cwd = fs.mkdtempSync(path.join(tmp, "repo-"));
-      spawnSync("git", ["init", "-q"], { cwd });
-      spawnSync("git", ["remote", "add", "origin", url], { cwd });
-      expect(slugFromEnvironment(path.join(tmp, "home2"), cwd)).toBe(want);
+      spawnSync("git", ["init", "-q"], { cwd, timeout: 30_000 });
+      spawnSync("git", ["remote", "add", "origin", url], { cwd, timeout: 30_000 });
+      expect(slugFromEnvironment(path.join(tmp, "home2"), cwd)).toBe("acme-Widget");
     }
+    // A different host with the same owner/repo gets acme-Widget in a fresh home,
+    // and disambiguates to acme-Widget-<8hex> when sharing a home with github.com/acme/Widget.
+    const glCwd = fs.mkdtempSync(path.join(tmp, "repo-gl-"));
+    spawnSync("git", ["init", "-q"], { cwd: glCwd, timeout: 30_000 });
+    spawnSync("git", ["remote", "add", "origin", "https://gitlab.com/acme/Widget"], { cwd: glCwd, timeout: 30_000 });
+    expect(slugFromEnvironment(path.join(tmp, "home2-gl"), glCwd)).toBe("acme-Widget");
+    expect(slugFromEnvironment(path.join(tmp, "home2"), glCwd)).toMatch(/^acme-Widget-[0-9a-f]{8}$/);
   });
 
   test("step 3: falls back to the sanitized directory name", () => {
@@ -90,7 +99,7 @@ describe("native slug fallback mirrors bin/gstack-slug", () => {
     const key = path.join(home, "slug-cache", toMsysPath(cwd).replace(/\//g, "_"));
     expect(fs.existsSync(key)).toBe(true);
     // no trailing newline: gstack-slug writes with printf '%s'
-    expect(fs.readFileSync(key, "utf-8")).toBe(slug);
+    expect(fs.readFileSync(key, "utf-8")).toBe(`v2:${slug}`);
   });
 
   test("never returns the empty string", () => {
@@ -197,7 +206,7 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
 
     expect(slugFromEnvironment(nativeHome(), siteSubdir)).toBe("loadout");
     // The cache file itself must have been overwritten (self-healing).
-    expect(fs.readFileSync(cacheFile, "utf-8")).toBe("loadout");
+    expect(fs.readFileSync(cacheFile, "utf-8")).toBe("v2:loadout");
   });
 
   test("sticky cache (#2212): a cached identity that is NOT the old-bug shape survives", () => {
@@ -231,8 +240,8 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     const projectRoot = path.join(tmp, "realgit");
     const subdir = path.join(projectRoot, "src", "deep");
     fs.mkdirSync(subdir, { recursive: true });
-    spawnSync("git", ["init", "-q", projectRoot]);
-    spawnSync("git", ["-C", projectRoot, "remote", "add", "origin", "https://github.com/foo/bar.git"]);
+    spawnSync("git", ["init", "-q", projectRoot], { timeout: 30_000 });
+    spawnSync("git", ["-C", projectRoot, "remote", "add", "origin", "https://github.com/foo/bar.git"], { timeout: 30_000 });
     expectBoth(subdir, "foo-bar");
   });
 
@@ -269,10 +278,10 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     const outer = path.join(tmp, "outer-project");
     const inner = path.join(outer, "vendor", "inner-lib");
     fs.mkdirSync(inner, { recursive: true });
-    spawnSync("git", ["init", "-q", outer]);
-    spawnSync("git", ["-C", outer, "remote", "add", "origin", "git@github.com:acme/outer.git"]);
-    spawnSync("git", ["init", "-q", inner]);
-    spawnSync("git", ["-C", inner, "remote", "add", "origin", "git@github.com:vendor/inner.git"]);
+    spawnSync("git", ["init", "-q", outer], { timeout: 30_000 });
+    spawnSync("git", ["-C", outer, "remote", "add", "origin", "git@github.com:acme/outer.git"], { timeout: 30_000 });
+    spawnSync("git", ["init", "-q", inner], { timeout: 30_000 });
+    spawnSync("git", ["-C", inner, "remote", "add", "origin", "git@github.com:vendor/inner.git"], { timeout: 30_000 });
     expectBoth(inner, "acme-outer");
   });
 
@@ -286,8 +295,8 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     fs.mkdirSync(path.join(strayHome, ".git"), { recursive: true }); // empty — invalid repo
     const repo = path.join(strayHome, "work", "repo");
     fs.mkdirSync(repo, { recursive: true });
-    spawnSync("git", ["init", "-q", repo]);
-    spawnSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/garrytan/gstack"]);
+    spawnSync("git", ["init", "-q", repo], { timeout: 30_000 });
+    spawnSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/garrytan/gstack"], { timeout: 30_000 });
     expectBoth(repo, "garrytan-gstack");
     expect(slugFromEnvironment(nativeHome(), repo)).not.toBe("strayhome");
   });
@@ -299,9 +308,9 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     const outer = path.join(tmp, "outer-plain");
     const inner = path.join(outer, "vendor", "inner-lib");
     fs.mkdirSync(inner, { recursive: true });
-    spawnSync("git", ["init", "-q", outer]); // no origin — marker-only repo
-    spawnSync("git", ["init", "-q", inner]);
-    spawnSync("git", ["-C", inner, "remote", "add", "origin", "git@github.com:vendor/inner.git"]);
+    spawnSync("git", ["init", "-q", outer], { timeout: 30_000 }); // no origin — marker-only repo
+    spawnSync("git", ["init", "-q", inner], { timeout: 30_000 });
+    spawnSync("git", ["-C", inner, "remote", "add", "origin", "git@github.com:vendor/inner.git"], { timeout: 30_000 });
     expectBoth(inner, "vendor-inner");
   });
 
@@ -313,8 +322,8 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     fs.mkdirSync(path.join(strayHome, ".git"), { recursive: true });
     const repo = path.join(strayHome, "git", "proj");
     fs.mkdirSync(repo, { recursive: true });
-    spawnSync("git", ["init", "-q", repo]);
-    spawnSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/garrytan/gstack"]);
+    spawnSync("git", ["init", "-q", repo], { timeout: 30_000 });
+    spawnSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/garrytan/gstack"], { timeout: 30_000 });
 
     const cacheDir = path.join(nativeHome(), "slug-cache");
     fs.mkdirSync(cacheDir, { recursive: true });
@@ -323,7 +332,7 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
 
     expect(slugFromEnvironment(nativeHome(), repo)).toBe("garrytan-gstack");
     // The cache file itself must have been overwritten (self-healing).
-    expect(fs.readFileSync(cacheFile, "utf-8")).toBe("garrytan-gstack");
+    expect(fs.readFileSync(cacheFile, "utf-8")).toBe("v2:garrytan-gstack");
   });
 
   test("package.json wrapper root (no .git): sticky basename slug is PRESERVED — heal is stray-repo-shape only", () => {
@@ -335,8 +344,8 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     const inner = path.join(wrapper, "apps", "web");
     fs.mkdirSync(inner, { recursive: true });
     fs.writeFileSync(path.join(wrapper, "package.json"), '{"name":"wrapper"}\n');
-    spawnSync("git", ["init", "-q", inner]);
-    spawnSync("git", ["-C", inner, "remote", "add", "origin", "https://github.com/acme/web.git"]);
+    spawnSync("git", ["init", "-q", inner], { timeout: 30_000 });
+    spawnSync("git", ["-C", inner, "remote", "add", "origin", "https://github.com/acme/web.git"], { timeout: 30_000 });
 
     const cacheDir = path.join(nativeHome(), "slug-cache");
     fs.mkdirSync(cacheDir, { recursive: true });
@@ -344,7 +353,7 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     fs.writeFileSync(cacheFile, "wrapperproj"); // legit sticky identity
 
     expect(slugFromEnvironment(nativeHome(), inner)).toBe("wrapperproj"); // NOT healed to acme-web
-    expect(fs.readFileSync(cacheFile, "utf-8")).toBe("wrapperproj");
+    expect(fs.readFileSync(cacheFile, "utf-8")).toBe("v2:wrapperproj");
 
     // The bash implementation agrees on the same fixture (own home, seeded cache).
     if (HAS_BASH) {
@@ -361,8 +370,8 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     // fire even though cached == basename(project root).
     const repo = path.join(tmp, "stickyproj");
     fs.mkdirSync(repo, { recursive: true });
-    spawnSync("git", ["init", "-q", repo]);
-    spawnSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/x/y.git"]);
+    spawnSync("git", ["init", "-q", repo], { timeout: 30_000 });
+    spawnSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/x/y.git"], { timeout: 30_000 });
 
     const cacheDir = path.join(nativeHome(), "slug-cache");
     fs.mkdirSync(cacheDir, { recursive: true });
@@ -370,7 +379,7 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     fs.writeFileSync(cacheFile, "stickyproj"); // pre-origin basename identity
 
     expect(slugFromEnvironment(nativeHome(), repo)).toBe("stickyproj");
-    expect(fs.readFileSync(cacheFile, "utf-8")).toBe("stickyproj");
+    expect(fs.readFileSync(cacheFile, "utf-8")).toBe("v2:stickyproj");
   });
 
   test('hostile origin `url = ..` never becomes a dot slug — basename fallback (dot-only guard)', () => {
@@ -379,8 +388,8 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     // implementations must reject it and fall through to the basename.
     const repo = path.join(tmp, "dotty");
     fs.mkdirSync(repo, { recursive: true });
-    spawnSync("git", ["init", "-q", repo]);
-    spawnSync("git", ["-C", repo, "remote", "add", "origin", ".."]);
+    spawnSync("git", ["init", "-q", repo], { timeout: 30_000 });
+    spawnSync("git", ["-C", repo, "remote", "add", "origin", ".."], { timeout: 30_000 });
     expectBoth(repo, "dotty");
   });
 
@@ -404,6 +413,65 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     expect(fs.existsSync(cacheFile)).toBe(false);
   });
 
+  test("nested-group remotes (#3003): 2/3/4-segment ssh+https agree with bin/gstack-slug and the golden vectors", () => {
+    const vectors: Array<{ url: string; slug: string }> = JSON.parse(
+      fs.readFileSync(path.join(import.meta.dir, "fixtures", "remote-identity-vectors.json"), "utf-8"),
+    );
+    const urls = [
+      "https://github.com/garrytan/gstack.git",
+      "git@github.com:garrytan/gstack.git",
+      "https://gitlab.com/customer-a/product/repo.git",
+      "ssh://git@gitlab.com:2222/customer-a/product/repo.git",
+      "git@gitlab.example.com:group/sub/team/repo.git",
+      "https://gitlab.example.com/group/sub/team/repo",
+    ];
+    for (const url of urls) {
+      const want = vectors.find((v) => v.url === url)!.slug;
+      const repo = fs.mkdtempSync(path.join(tmp, "nested-"));
+      spawnSync("git", ["init", "-q", repo], { timeout: 30_000 });
+      spawnSync("git", ["-C", repo, "remote", "add", "origin", url], { timeout: 30_000 });
+      expectBoth(repo, want);
+    }
+  });
+
+  test("unversioned legacy cache of a 3-segment remote is upgraded once and rewritten as v2 (#3003)", () => {
+    const repo = path.join(tmp, "nested-upgrade");
+    fs.mkdirSync(repo, { recursive: true });
+    spawnSync("git", ["init", "-q", repo], { timeout: 30_000 });
+    spawnSync("git", ["-C", repo, "remote", "add", "origin", "git@gitlab.com:customer-a/product/repo.git"], { timeout: 30_000 });
+    const cacheFile = slugCacheFile(nativeHome(), repo);
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    fs.writeFileSync(cacheFile, "product-repo"); // what the pre-#3003 resolver cached
+    expect(slugFromEnvironment(nativeHome(), repo)).toBe("product-repo-5eca1fe041984543");
+    expect(fs.readFileSync(cacheFile, "utf-8")).toBe("v2:product-repo-5eca1fe041984543");
+    expect(readVersionedSlugCache(nativeHome(), repo)).toBe("product-repo-5eca1fe041984543");
+    if (HAS_BASH) {
+      const bashCache = path.join(tmp, "bash-home", ".gstack", "slug-cache", toMsysPath(repo).replace(/\//g, "_"));
+      fs.mkdirSync(path.dirname(bashCache), { recursive: true });
+      fs.writeFileSync(bashCache, "product-repo");
+      expect(bashSlug(repo)).toBe("product-repo-5eca1fe041984543");
+      expect(fs.readFileSync(bashCache, "utf-8")).toBe("v2:product-repo-5eca1fe041984543");
+    }
+  });
+
+  test("readVersionedSlugCache accepts only v2 entries with a usable value", () => {
+    const cwd = path.join(tmp, "cache-reader");
+    fs.mkdirSync(cwd);
+    const file = slugCacheFile(nativeHome(), cwd);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    expect(readVersionedSlugCache(nativeHome(), cwd)).toBeUndefined();
+    for (const [content, want] of [
+      ["legacy-unversioned", undefined],
+      ["v2:", undefined],
+      ["v2:..", undefined],
+      ["v2:a/../b", "a..b"],
+      ["v2:owner-repo", "owner-repo"],
+    ] as const) {
+      fs.writeFileSync(file, content);
+      expect(readVersionedSlugCache(nativeHome(), cwd)).toBe(want);
+    }
+  });
+
   test("outermostProjectRoot terminates on hostile path forms (dirname fixed points)", () => {
     // Mirrors the windows-free-tests regression on the bash side: mixed-form
     // paths must hit the dirname fixed point, not loop. A hang here would trip
@@ -411,5 +479,33 @@ describe("walk-up parity with bin/gstack-slug (outermost project root)", () => {
     for (const hostile of ["C:/Users/nobody/project", ".", "//server/share/dir"]) {
       expect(typeof outermostProjectRoot(hostile)).toBe("string");
     }
+  });
+
+  test.skipIf(process.platform === "win32")("pure-Bash dirname helpers survive set -euo pipefail on Windows drive paths", () => {
+    const fastLib = path.join(ROOT, "bin", "gstack-git-fast.sh");
+    const slugBin = path.join(ROOT, "bin", "gstack-slug");
+    const slugSrc = fs.readFileSync(slugBin, "utf-8");
+    const m = slugSrc.match(/_slug_dirname\(\) \{[\s\S]*?\n\}/);
+    expect(m).toBeTruthy();
+    const script = [
+      "set -euo pipefail",
+      `. "${fastLib}"`,
+      m![0],
+      'for p in "D:/a/gstack/bin/gstack-slug" "D:\\a\\gstack\\bin\\gstack-slug" "D:/a" "D:/" "/a/b" "/a" "/"; do',
+      '  gstack_fast_dirname "$p"; _slug_dirname "$p"',
+      '  printf "%s|%s|%s\n" "$p" "$_gfd_out" "$_sd_out"',
+      "done",
+    ].join("\n");
+    const r = spawnSync("bash", ["-c", script], { encoding: "utf-8", timeout: 15_000 });
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim().split("\n")).toEqual([
+      "D:/a/gstack/bin/gstack-slug|D:/a/gstack/bin|D:/a/gstack/bin",
+      "D:\\a\\gstack\\bin\\gstack-slug|D:/a/gstack/bin|D:/a/gstack/bin",
+      "D:/a|D:/|D:/",
+      "D:/|D:/|D:/",
+      "/a/b|/a|/a",
+      "/a|/|/",
+      "/|/|/",
+    ]);
   });
 });

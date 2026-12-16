@@ -1,9 +1,16 @@
 # How to put diagrams in your documents (and export beyond PDF)
 
+> **Prerequisite:** `/make-pdf` and `/diagram` live in the opt-in `dev-tools` pack (outside the default Core-10 install). Add them without replacing saved packs using `~/.claude/skills/gstack/setup --add-include make-pdf,diagram` (or set your active pack list with `--pack dev-tools`).
+
 This guide covers the diagram + multi-format engine that ships with
 `/make-pdf` and `/diagram` (v1.58.0.0+). Everything here runs fully offline:
-the mermaid and excalidraw runtimes are vendored in `lib/diagram-render/`,
-loaded into the browse daemon's Chromium. No CDN, no network at render time.
+the mermaid and excalidraw runtimes are vendored in `lib/diagram-render/` and
+loaded into a browser by `bin/gstack-render.ts`, which serves the bundle from
+your machine on loopback for the length of one render. No CDN, no network at
+render time. The browser is your Aside browser when it is open (macOS 15+);
+when it is not — Linux, Windows, or the app closed — the same bundle renders in
+gstack's own bundled browser, so it renders offline on every platform (PNGs
+come out at 1x on the fallback, 2x through Aside).
 
 ## Render a mermaid diagram inside a PDF
 
@@ -13,7 +20,7 @@ Put a fence in your markdown. That's it.
 ```mermaid title="Render pipeline"
 graph LR
   A[markdown] --> B[prepass]
-  B --> C[Chromium]
+  B --> C[browser]
   C --> D[PDF]
 ```
 ````
@@ -54,9 +61,11 @@ so a phone photo doesn't bloat the document.
 
 Image safety defaults: remote (http/https) images are **blocked with a
 visible placeholder** unless you pass `--allow-network`. An image path that
-resolves outside the markdown's directory (even through a symlink) still
-inlines but warns loudly. Files over 64MB and non-regular files (fifos,
-devices) degrade to a placeholder instead of hanging the render.
+resolves outside the markdown's directory (even through a symlink) is never
+read: it renders as a visible placeholder with a warning. Only image files
+(png, jpeg, gif, webp, svg) inline; other files, files over 64MB and
+non-regular files (fifos, devices) degrade to a placeholder instead of
+hanging the render.
 
 Per-image directives go immediately after the image:
 
@@ -118,6 +127,30 @@ artifact — an upstream converter limitation the skill will tell you about.
 For documents, embed the `.mmd` source in your markdown instead of the PNG —
 `/make-pdf` renders it as vector and the diagram stays editable forever.
 
+## Verify diagrams for clipping and overlap (`--verify`)
+
+Pass the opt-in `--verify` flag to `bin/gstack-render.ts` to run a deterministic
+SVG geometry and staged overflow-release clipping check in the offline
+diagram renderer (zero extra dependencies, zero AI calls):
+
+```bash
+# Verify an SVG produced during a render
+bun --no-env-file --config=/dev/null run ~/.claude/skills/gstack/bin/gstack-render.ts "<staged>" \
+  --wait-selector '#done' --verify \
+  --eval "window.__renderMermaid('diagram-1', atob('$SRC')).then(s => (window.__svg = s))" --out diagram.svg
+
+# Or verify an existing SVG file directly (add --verify-json for structured output)
+bun --no-env-file --config=/dev/null run ~/.claude/skills/gstack/bin/gstack-render.ts diagram.svg --verify
+```
+
+The check catches strokes and arrowheads clipped outside `viewBox`, text
+overflowing enclosing boxes or clip paths, sibling node and cluster-label
+collisions, and collapsed zero-area nodes while preserving nested subgraphs and
+decorative `clip-path` / `mask` gradients. Exit codes: `0` pass, `1` defects
+found, `2` invalid SVG or runtime error, `3` `skipped: too_large` when raster
+area exceeds the `16 MP` cap (`--verify-max-pixels` overrides the cap;
+`--verify-width` sets the verification width).
+
 ## CI: fail loud instead of shipping placeholders
 
 ```bash
@@ -125,9 +158,9 @@ make-pdf generate docs.md --strict
 ```
 
 Missing local images, blocked remote images, out-of-tree image reads (a path
-or symlink resolving outside the markdown's directory), oversized files
-(>64MB), and non-regular files all exit non-zero instead of degrading to a
-warning or placeholder — for docs pipelines where a broken image should
+or symlink resolving outside the markdown's directory), non-image files,
+oversized files (>64MB), and non-regular files all exit non-zero instead of
+degrading to a warning or placeholder — for docs pipelines where a broken image should
 break the build.
 
 ## Troubleshooting
@@ -142,5 +175,5 @@ break the build.
   boundaries silently disable `direction`).
 - **"[remote image blocked]" placeholder** → remote images are never fetched
   by default (offline posture); the tag is replaced with a visible
-  placeholder so Chromium can't fetch it at print time either. Pass
+  placeholder so the browser can't fetch it at print time either. Pass
   `--allow-network` to opt in.

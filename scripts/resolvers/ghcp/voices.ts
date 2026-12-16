@@ -34,7 +34,7 @@ export interface ReviewVoice {
 }
 
 /** The implementer / primary model. Reviewer voices must differ from this. */
-export const IMPLEMENTER_MODEL = 'claude-opus-4.8';
+export const IMPLEMENTER_MODEL = 'claude-opus-5-5';
 
 /**
  * Independent reviewer voices, dispatched in parallel for a diverse panel.

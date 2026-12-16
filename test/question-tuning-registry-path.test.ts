@@ -17,6 +17,7 @@ import * as path from 'path';
 import { HOST_PATHS } from '../scripts/resolvers/types';
 import type { TemplateContext } from '../scripts/resolvers/types';
 import { generateQuestionTuning } from '../scripts/resolvers/question-tuning';
+import { expectMentions } from './helpers/prompt-structure';
 
 const ROOT = path.join(import.meta.dir, '..');
 
@@ -50,13 +51,24 @@ describe('question-tuning registry path is absolute (#2489)', () => {
     }
   });
 
+  test('question identity covers prose and ad hoc IDs without enabling disabled tuning', () => {
+    for (const host of ['claude', 'codex'] as const) {
+      const out = generateQuestionTuning(makeCtx(host));
+      expect(out).toContain('skip entirely if `QUESTION_TUNING: false`');
+      expectMentions(out, [['before', 'conductor/fallback', 'askuserquestion']], 'out');
+      expect(out).toContain('`<gstack-qid:{question_id}>` once in the question text itself');
+    }
+  });
+
   test('the interpolated path points at a file that exists in the install tree', () => {
     expect(fs.existsSync(path.join(ROOT, 'scripts', 'question-registry.ts'))).toBe(true);
   });
 
-  test('rendered SKILL.md carries the absolute path', () => {
+  test('rendered full preamble reference carries the absolute path and SKILL.md never emits a relative one', () => {
     const rendered = fs.readFileSync(path.join(ROOT, 'plan-eng-review', 'SKILL.md'), 'utf-8');
-    expect(rendered).toContain('~/.claude/skills/gstack/scripts/question-registry.ts');
     expect(rendered).not.toContain('`scripts/question-registry.ts`');
+    const fullRef = fs.readFileSync(path.join(ROOT, 'references', 'preamble-full.md'), 'utf-8');
+    expect(fullRef).toContain('~/.claude/skills/gstack/scripts/question-registry.ts');
+    expect(fullRef).not.toContain('`scripts/question-registry.ts`');
   });
 });

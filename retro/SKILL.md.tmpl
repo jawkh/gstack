@@ -6,8 +6,7 @@ description: |
   Weekly engineering retrospective. Analyzes commit history, work patterns,
   and code quality metrics with persistent history and trend tracking.
   Team-aware: breaks down per-person contributions with praise and growth areas.
-  Use when asked to "weekly retro", "what did we ship", or "engineering retrospective".
-  Proactively suggest at the end of a work week or sprint. (gstack)
+  Use when asked to "weekly retro", "what did we ship", or "engineering retrospective". (gstack)
 allowed-tools:
   - Bash
   - Read
@@ -23,21 +22,19 @@ gbrain:
   context_queries:
     - id: prior-retros
       kind: filesystem
-      # #2552: /retro writes .context/retros/*.json (repo-local; see the save
-      # step below) — the old ~/.gstack/.../retros/*.md glob matched a
-      # directory and extension nothing ever writes, so this query was dead.
-      glob: ".context/retros/*.json"
+      # /retro writes its history here, shared by every worktree (Step 13).
+      glob: "{gstack_state_root}/projects/{repo_slug}/retros/*.json"
       sort: mtime_desc
       limit: 5
       render_as: "## Prior retros for this project"
     - id: recent-timeline
       kind: filesystem
-      glob: "~/.gstack/projects/{repo_slug}/timeline.jsonl"
+      glob: "{gstack_state_root}/projects/{repo_slug}/timeline.jsonl"
       tail: 30
       render_as: "## Recent timeline events"
     - id: recent-learnings
       kind: filesystem
-      glob: "~/.gstack/projects/{repo_slug}/learnings.jsonl"
+      glob: "{gstack_state_root}/projects/{repo_slug}/learnings.jsonl"
       tail: 10
       render_as: "## Recent learnings"
 ---
@@ -48,7 +45,7 @@ gbrain:
 
 # /retro — Weekly Engineering Retrospective
 
-Generates a comprehensive engineering retrospective analyzing commit history, work patterns, and code quality metrics. Team-aware: identifies the user running the command, then analyzes every contributor with per-person praise and growth opportunities. Designed for a senior IC/CTO-level builder using Claude Code as a force multiplier.
+Analyze commit history, work patterns, and code quality for the current user and every contributor, with evidence-backed praise and growth opportunities.
 
 ## User-invocable
 When the user types `/retro`, run this skill.
@@ -73,20 +70,17 @@ Parse the argument to determine the time window. Default to 7 days if no argumen
 
 **Midnight-aligned windows:** For day (`d`) and week (`w`) units, compute an absolute start date at local midnight, not a relative string. For example, if today is 2026-03-18 and the window is 7 days: the start date is 2026-03-11. Use `--since "2026-03-11T00:00:00"` — the explicit `T00:00:00` suffix ensures git starts from midnight. Without it, git uses the current wall-clock time (e.g., `--since "2026-03-11"` at 11pm means 11pm, not midnight). For week units, multiply by 7 to get days (e.g., `2w` = 14 days back). For hour (`h`) units, use `--since "N hours ago"` since midnight alignment does not apply to sub-day windows. Compute "today" from the user-visible `## currentDate` tag in the session reminder — NEVER from `date` (the system clock can be hours off in containerized harnesses). If you cannot reliably compute "today", stop and ask the user via AskUserQuestion rather than proceeding.
 
-**Argument validation:** If the argument doesn't match a number followed by `d`, `h`, or `w`, the word `compare` (optionally followed by a window), or the word `global` (optionally followed by a window), show this usage and stop:
+**Argument validation:** If the argument doesn't match `<N>[dhw]`, `compare [window]`, or `global [window]`, show this usage and stop:
 ```
-Usage: /retro [window | compare | global]
-  /retro              — last 7 days (default)
-  /retro 24h          — last 24 hours
-  /retro 14d          — last 14 days
-  /retro 30d          — last 30 days
-  /retro compare      — compare this period vs prior period
-  /retro compare 14d  — compare with explicit window
-  /retro global       — cross-project retro across all AI tools (7d default)
-  /retro global 14d   — cross-project retro with explicit window
+Usage: /retro [window | compare [window] | global [window]]
+  /retro            — last 7 days (default; also 24h, 14d, 30d, 2w)
+  /retro compare    — this period vs prior period (optional window)
+  /retro global     — cross-project retro across AI tools (7d default)
 ```
 
-**If the first argument is `global`:** Skip the normal repo-scoped retro (Steps 1-14). Instead, follow the **Global Retrospective** flow at the end of this document. The optional second argument is the time window (default 7d). This mode does NOT require being inside a git repo.
+**Routing:** `global` skips all repo-scoped steps, including Prior Learnings, Step 0.5, and post-report capture; follow **Global Retrospective Mode** (no git repo required). `compare` follows **Compare Mode**. Both accept an optional window (default 7d). Otherwise run the repo-scoped flow below.
+
+`<default>` is the base branch from the preceding **Step 0: Detect platform and base branch**. `<today>` is the session-reminder date; reuse it in all snapshot filenames, never re-read the clock.
 
 {{LEARNINGS_SEARCH}}
 
@@ -103,20 +97,20 @@ Remember whether the fetch succeeded — the stale-base guard in Step 1 only BLO
 
 ### Step 1: Gather Metrics (one command)
 
-All raw data gathering and metric computation runs through `gstack-retro-metrics` — one command instead of a dozen git pipelines. Substitute the base branch detected in Step 0 and the midnight-aligned start computed above:
+Run `gstack-retro-metrics` with the detected base branch and computed start (when Step 0.5's fetch succeeded, pass `--today "<today>"` so 48h follow-up settlement measures against at least the start of `<today>` while keeping same-day commits in the window; omit `--today` when offline or fetch failed):
 
 ```bash
-_RM="$HOME/.claude/skills/gstack/bin/gstack-retro-metrics"
+_RM="{{RUNTIME_ROOT}}/bin/gstack-retro-metrics"
 [ -x "$_RM" ] || _RM=".claude/skills/gstack/bin/gstack-retro-metrics"
-"$_RM" --base "<default>" --since "<since>" \
-  || echo "RETRO_METRICS: unavailable — stale install (compute metrics manually from the steps below)"
+"$_RM" --base "<default>" --since "<since>" --today "<today>" \
+  || echo "RETRO_METRICS: unavailable — stale install (read the helper source for manual computation)"
 ```
 
-Read the labeled `METRIC_NAME: value` lines — they feed every step below. **Degraded mode:** if `RETRO_METRICS_PROTO: 1` is missing from the output, the install is stale; compute each metric manually with git commands, using the metric definitions in Steps 2-11 as the spec.
+Read the `METRIC_NAME: value` lines. **Degraded mode:** without `RETRO_METRICS_PROTO: 1`, reproduce computations from the installed `bin/gstack-retro-metrics` source, not the presentation steps below. If source or metrics are unavailable, say so; never invent values. Suggest `/gstack-upgrade` to restore the helper.
 
 **Identity:** `USER_NAME` is **"you"** — the person reading this retro. All other authors are teammates. Orient the narrative around this: "your" commits vs teammate contributions.
 
-**Stale-base + bad-today-anchor guard.** The script echoes `GUARD_LATEST_COMMIT: <DATE>` (newest commit on the analyzed ref). If "today" drifts (model session-context error) or the local `origin/<default>` is materially behind the remote, the window returns zero or near-zero commits and the retro would fabricate a coherent-looking narrative from nothing. Evaluate in this order:
+**Stale-base + bad-today-anchor guard.** `GUARD_LATEST_COMMIT: <DATE>` is the newest commit on the analyzed ref. A wrong "today" or stale ref can produce an empty window. Evaluate in order:
 
 1. If `GUARD_REMOTE: none` or `GUARD_HEAD: detached` or the Step 0.5 fetch failed: proceed, but carry the disclosure into the narrative ("offline run, window not freshness-verified") rather than silently misreporting.
 2. If the Step 0.5 fetch succeeded AND the `GUARD_LATEST_COMMIT` date is **older than (today − window-days)**: BLOCK with: "Retro window is stale. Latest commit on `origin/<default>` was `<DATE>`, but the window covers `<since>` to `<today>`. This usually means either (a) today's date is wrong in this session or (b) `origin/<default>` is materially behind the remote. Confirm today's date via the session reminder; if today is correct, run `git fetch origin <default>` manually and re-run /retro." Stop the skill until the user resolves.
@@ -151,24 +145,31 @@ Also check `RETRO_REF`: if it is not `origin/<default>` (local-only repo, missin
 | `TEST_FILES_TOTAL` / `TEST_FILES_CHANGED` / `REGRESSION_TEST_COMMITS` / `REGRESSION_COMMIT` | Test health: repo-wide test file count, test files changed in window, `test(qa):` / `test(design):` / `test: coverage` commits |
 | `VERSION_RANGE` | First → last VERSION file value in the window (when tracked) |
 | `TEAM_STREAK` / `USER_STREAK` | Consecutive commit days with anchor date (Step 11) |
-| `RETRO_CONTEXT` / `GREPTILE_HISTORY` / `TODOS_FILE` / `SKILL_USAGE_LOG` / `EUREKA_LOG` | Presence of optional inputs — Read the ones marked present |
+| `RETRO_CONTEXT` / `GREPTILE_HISTORY` / `REVIEW_BOT_HISTORY` / `TODOS_FILE` / `SKILL_USAGE_LOG` / `EUREKA_LOG` | Presence of optional inputs |
+| `FRICTION` / `FRICTION_SOURCES` | Friction by skill, top 3 (`questions=absent`: untracked) |
+| `SECOND_LOOK_REVERTS` / `SECOND_LOOK_REVERT` / `SECOND_LOOK_FOLLOWUPS_48H` / `SECOND_LOOK_FOLLOWUP_FILE` | Explicit linked reverts (target verified on ref) separated from unlabeled 48h same-file production follow-up clues (`unavailable` when history or the 48h window is incomplete) |
 
 **Optional inputs** (Read each file the script marks `present`):
 
-- `RETRO_CONTEXT: present` → Read `~/.gstack/retro-context.md`. It is user-authored and may contain meeting notes, calendar events, decisions, and other context that doesn't appear in git history. Incorporate it into the retro narrative where relevant.
-- `GREPTILE_HISTORY: present` → Read `~/.gstack/greptile-history.md`. Filter entries to the retro window by date. Count by type: `fix`, `fp`, `already-fixed`. Signal ratio = `(fix + already-fixed) / (fix + already-fixed + fp)`. Skip unparseable lines silently; if no entries fall in the window, skip the Greptile metric row.
+- `RETRO_CONTEXT: present` → Read the path it prints. It is user-authored and may contain meeting notes, calendar events, decisions, and other context that doesn't appear in git history. Incorporate it into the retro narrative where relevant.
+- `REVIEW_BOT_HISTORY` / `GREPTILE_HISTORY: present` → Read each printed path (column 6: bot; old rows Greptile's). Filter to the window. Per bot, count `fix`, `fp`, `already-fixed`; signal = `(fix + already-fixed) / (fix + already-fixed + fp)`. Skip unparseable lines; with none in the window, skip the row.
 - `TODOS_FILE: present` → Read `TODOS.md`. Compute: total open TODOs (exclude the `## Completed` section), P0/P1 count, P2 count, items completed this period (Completed entries dated within the window), items added this period (cross-reference `COMMIT:` lines that touched TODOS.md).
-- `SKILL_USAGE_LOG: present` → Read `~/.gstack/analytics/skill-usage.jsonl`. Filter to the window by `ts`. Separate skill activations (no `event` field) from hook fires (`event: "hook_fire"`). Aggregate by skill name.
-- `EUREKA_LOG: present` → Read `~/.gstack/analytics/eureka.jsonl`. Filter to the window by `ts`. For each eureka moment note the skill that flagged it, the branch, and a one-line summary of the insight.
+- `SKILL_USAGE_LOG: present` → Read the path it prints. Filter to the window by `ts`. Separate skill activations (no `event` field) from hook fires (`event: "hook_fire"`). Aggregate by skill name.
+- `EUREKA_LOG: present` → Read the path it prints. Filter to the window by `ts`. For each eureka moment note the skill that flagged it, the branch, and a one-line summary of the insight.
 
 ### Step 2: Compute Metrics
 
-Present these metrics in a summary table, straight from the metric lines:
+Most rows come directly from the metric lines. Gather the two shipping outcomes separately before building the table:
+
+- **Merged PRs:** On GitHub, run `gh pr list --state merged --base "<default>" --search "merged:>=<start-date>" --limit 1000 --json number,title,mergedAt`. Filter `mergedAt` to the exact requested window, including its upper bound in compare mode. If the result hits the limit, paginate via the hosting API or label the count partial. On GitLab use the equivalent merged-MR listing. If hosting data is unavailable, show **PRs referenced** = `PRS_REFERENCED` instead; these are not verified merges. Save `prs_merged: null` in that case.
+- **Features shipped:** Read CHANGELOG changes on `RETRO_REF` in the same window (`git log <ref> --since "<since>" -p -- CHANGELOG.md`, adding `--until` for the prior window). Combine newly added user-visible capabilities with verified merged PR titles. Deduplicate entries referring to the same capability, excluding fixes, chores, and reverted work. Keep a short list of feature names with their source commit/PR beside the count. If neither source is available, show unavailable, not zero. This is an evidence-backed classification, not a metric-script line.
+
+Use the analyzed ref in the commit-count label (not always `main`). Test health counts **files changed**, not tests added or test cases; use `TEST_FILES_TOTAL`, `TEST_FILES_CHANGED`, and `REGRESSION_TEST_COMMITS` respectively.
 
 | Metric | Value |
 |--------|-------|
 | **Features shipped** (from CHANGELOG + merged PR titles) | N |
-| Commits to main | N |
+| Commits to analyzed ref | N |
 | Weighted commits (`WEIGHTED_COMMITS`) | N |
 | Contributors | N |
 | PRs merged | N |
@@ -182,14 +183,12 @@ Present these metrics in a summary table, straight from the metric lines:
 | Active days | N |
 | Detected sessions | N |
 | Avg raw LOC/session-hour | N |
-| Greptile signal | N% (Y catches, Z FPs) |
-| Test Health | N total tests · M added this period · K regression tests |
+| Bot signal | N% per bot (Y catches, Z FPs) |
+| Test Health | N test files · M changed this period · K regression test commits |
+| Changes worth a second look | X explicit linked reverts · Y/Z settled commits touched again in 48h (clues only) |
 
-**Metric order rationale (V1):** features shipped leads — what users got. Commits
-and weighted commits reflect intent-to-ship. Logical SLOC added reflects real
-new functionality. Raw LOC is demoted to context because AI inflates it; ten
-lines of a good fix is not less shipping than ten thousand lines of scaffold.
-See docs/designs/PLAN_TUNING_V1.md §Workstream C.
+Lead with user-visible features, then commit and logical-SLOC metrics; raw LOC
+is only context, not impact.
 
 Then show a **per-author leaderboard** immediately below, from the `AUTHOR:` lines:
 
@@ -206,7 +205,8 @@ Conditional rows (skip each when its input is absent or empty in the window):
 
 ```
 | Backlog Health | N open (X P0/P1, Y P2) · Z completed this period |
-| Skill Usage | /ship(12) /qa(8) /review(5) · 3 safety hook fires |
+| Skill Usage | /gstack-ship(12) /qa(8) /review(5) · 3 safety hook fires |
+| Friction by skill | /gstack-ship 7 in 12 runs (4 questions, 3 aborts) · /qa 5 in 6 (5 questions) |
 | Eureka Moments | 2 this period |
 ```
 
@@ -259,6 +259,12 @@ Show the `HOTSPOT` lines (top 10 most-changed files). Flag:
 - Test files vs production files in the hotspot list
 - VERSION/CHANGELOG frequency (version discipline indicator)
 
+### Step 6.5: Changes worth a second look
+
+Step 1 passed `--today "<today>"` when Step 0.5's fetch succeeded (and omitted it offline so a stale ref stays anchored to its latest commit). Keep the two `SECOND_LOOK_*` signals separate, preserve `unavailable (...)` wording verbatim (never write 0 for it), never call 48h follow-ups a defect rate, and never guess token counts from git:
+- **Explicit linked reverts** (`SECOND_LOOK_REVERTS`, plus any `SECOND_LOOK_REVERT:` rows): commits that explicitly reversed an earlier change verified on `RETRO_REF`.
+- **48h same-file follow-ups** (`SECOND_LOOK_FOLLOWUPS_48H`, plus top `SECOND_LOOK_FOLLOWUP_FILE:` rows): settled production commits touched again within 48h (excluding unsettled commits in the trailing 48h). Frame strictly as unlabeled clues worth a glance — planned multi-PR iterations and shared registries land here too.
+
 ### Step 7: PR Size Distribution
 
 Report `COMMIT_SIZE_BUCKETS`:
@@ -266,6 +272,18 @@ Report `COMMIT_SIZE_BUCKETS`:
 - **Medium** (100-500 LOC)
 - **Large** (500-1500 LOC)
 - **XL** (1500+ LOC)
+
+### Step 7.5: Factory scorecard (optional)
+
+With `gh` authenticated, add what git cannot show: merged PRs (crew vs outside), lead time (PR open → merge, READY → merge), review passes per PR, gate runs and known cost, red-train rate, flaky events, issues opened vs closed, releases. Read-only, no spend; a busy week takes minutes.
+
+```bash
+_FS="{{RUNTIME_ROOT}}/bin/gstack-factory-scorecard"
+gh auth status >/dev/null 2>&1 && "$_FS" --base "<default>" --since-days "<window-days>" \
+  || echo "FACTORY_SCORECARD: unavailable"
+```
+
+Paste the table under **Factory scorecard**, third column included (what one of the best factories shows on that line). Keep any `unavailable (...)` wording; never write 0 for it. `SCORECARD_TREND:` accumulates the weeks. `crew/docs/recommended-harness.md#the-factory-scorecard` explains each line and the `--crew`, `--gate-workflow`, `--free-workflow`, `--train-prefix` knobs.
 
 ### Step 8: Focus Score + Ship of the Week
 
@@ -280,20 +298,16 @@ Report `COMMIT_SIZE_BUCKETS`:
 
 For each contributor (including the current user), the `AUTHOR:` line carries commits, insertions, deletions, test ratio, top areas, commit type mix, and peak hour; `AUTHOR_BIGGEST:` carries their single highest-impact commit. Use the `COMMIT:` lines to anchor everything in actual work.
 
-**For the current user ("You"):** This section gets the deepest treatment. Include all the detail from the solo retro — session analysis, time patterns, focus score. Frame it in first person: "Your peak hours...", "Your biggest ship..."
+**For the current user ("You"):** Include session analysis, time patterns, and focus score: "Your peak hours...", "Your biggest ship..."
 
 **For each teammate:** Write 2-3 sentences covering what they worked on and their pattern. Then:
 
-- **Praise** (1-2 specific things): Anchor in actual commits. Not "great work" — say exactly what was good. Examples: "Shipped the entire auth middleware rewrite in 3 focused sessions with 45% test coverage", "Every PR under 200 LOC — disciplined decomposition."
-- **Opportunity for growth** (1 specific thing): Frame as a leveling-up suggestion, not criticism. Anchor in actual data. Examples: "Test ratio was 12% this week — adding test coverage to the payment module before it gets more complex would pay off", "5 fix commits on the same file suggest the original PR could have used a review pass."
+- **Praise** (1-2 specifics): cite commits and what was good, not generic praise.
+- **Opportunity for growth** (1 specific): tie an actionable suggestion to data, not criticism. Step 14 supplies examples.
 
-**If only one contributor (solo repo):** Skip the team breakdown and proceed as before — the retro is personal.
+**If only one contributor (solo repo):** Skip the team breakdown — the retro is personal.
 
 **Co-author credit:** `COAUTHOR:` lines carry human `Co-Authored-By:` trailers — credit those authors for the commit alongside the primary author. AI co-authors (e.g., `noreply@anthropic.com`) are counted in `AI_ASSISTED_COMMITS` instead — track "AI-assisted commits" as a separate metric, never as a team member.
-
-{{LEARNINGS_LOG}}
-
-{{GBRAIN_SAVE_RESULTS}}
 
 ### Step 10: Week-over-Week Trends (if window >= 14d)
 
@@ -323,12 +337,8 @@ grep -rn "gstack-shortcut(" . \
   | grep -vE "gstack-shortcut\(dec-(<|\*)" || true
 ```
 
-(The exclusions keep docs that merely document the convention — generated
-SKILL.md, templates, skill installs — out of the ledger, and the trailing
-filter drops placeholder forms like `dec-<id>` / `dec-*` that documentation
-uses. Judgment call on what survives: discard any hit that quotes or tests
-the convention itself — a sample marker in a checklist, resolver source, or
-convention test — rather than marking a real cut corner in this repo's code.)
+Discard remaining hits that only document or test the convention (checklists,
+resolver examples, tests). Count only real shortcuts in this repo's code.
 
 For each hit, one ledger row: `<file>:<line>, <what was simplified>. ceiling: <X>. upgrade: <Y>.`
 - Markers carry a decision id (`dec-<id>`): join against `gstack-decision-search`
@@ -342,14 +352,18 @@ End the section with: `N markers, M with no trigger.` If none: `No shortcut debt
 
 ### Step 12: Load History & Compare
 
-Before saving the new snapshot, check for prior retro history:
+Load history, shared across worktrees (`<today>`: session-reminder date):
 
 ```bash
-setopt +o nomatch 2>/dev/null || true  # zsh compat
-ls -t .context/retros/*.json 2>/dev/null
+_RM="{{RUNTIME_ROOT}}/bin/gstack-retro-metrics"
+[ -x "$_RM" ] || _RM=".claude/skills/gstack/bin/gstack-retro-metrics"
+today="<today>"
+"$_RM" --history --next "$today"
 ```
 
-**If prior retros exist:** Load the most recent one using the Read tool. Calculate deltas for key metrics and include a **Trends vs Last Retro** section:
+`RETRO_PRIOR:` lists snapshots, newest first (skip `{}` stubs). On `RETRO_HISTORY_ERROR:` show its fix, skip history and Step 13. No `RETRO_FILE:` otherwise: stale helper; suggest `/gstack-upgrade`.
+
+**If prior retros exist:** Load the most recent one with the same `window` using the Read tool; if none matches, disclose that and skip historical deltas. Calculate deltas for available key metrics and include a **Trends vs Last Retro** section (in `compare` mode use the freshly computed prior period instead):
 ```
                     Last        Now         Delta
 Test ratio:         22%    →    41%         ↑19pp
@@ -360,27 +374,15 @@ Commits:            32     →    47          ↑47%
 Deep sessions:      3      →    5           ↑2
 ```
 
+**Recommendation follow-through:** If that matching-window snapshot has a `recommendations` key, score each prior recommendation as `addressed`, `partial` or `open` against this window's commits, changed files and metrics, citing the evidence. Render a **Recommendation follow-through** line in the report (for example "2 of 3 prior recommendations addressed"), then one line per item with its verdict. If the snapshot has no `recommendations` key, skip this silently.
+
 **If no prior retros exist:** Skip the comparison section and append: "First retro recorded — run again next week to see trends."
 
 ### Step 13: Save Retro History
 
-After computing all metrics (including streak) and loading any prior history for comparison, save a JSON snapshot:
+After computing all metrics (including streak) and loading any prior history for comparison, draft the tweetable summary and the "3 Things to Improve" items using the format in Step 14, then save a JSON snapshot. The Step 14 narrative must reuse this exact summary and these exact items. `streak_days` is the live **team** streak from Step 11 (0 when broken); put the personal streak in `user_streak_days`.
 
-```bash
-mkdir -p .context/retros
-```
-
-Determine the next sequence number for today (substitute the actual date for `$(date +%Y-%m-%d)`):
-```bash
-setopt +o nomatch 2>/dev/null || true  # zsh compat
-# Count existing retros for today to get next sequence number
-today=$(date +%Y-%m-%d)
-existing=$(ls .context/retros/${today}-*.json 2>/dev/null | wc -l | tr -d ' ')
-next=$((existing + 1))
-# Save as .context/retros/${today}-${next}.json
-```
-
-Use the Write tool to save the JSON file with this schema:
+Read Step 12's reserved `RETRO_FILE`, then Write it with this schema:
 ```json
 {
   "date": "2026-03-08",
@@ -410,7 +412,11 @@ Use the Write tool to save the JSON file with this schema:
   },
   "version_range": ["1.16.0.0", "1.16.1.0"],
   "streak_days": 47,
+  "user_streak_days": 32,
   "tweetable": "Week of Mar 1: 47 commits (3 contributors), 3.2k LOC, 38% tests, 12 PRs, peak: 10pm",
+  "recommendations": [
+    { "category": "testing", "text": "Stabilize the auth fixture in test/fixtures/ that flakes about 1 run in 4" }
+  ],
   "greptile": {
     "fixes": 3,
     "fps": 1,
@@ -420,38 +426,36 @@ Use the Write tool to save the JSON file with this schema:
 }
 ```
 
-**Note:** Only include the `greptile` field if `~/.gstack/greptile-history.md` exists and has entries within the time window. Only include the `backlog` field if `TODOS.md` exists. Only include the `test_health` field if test files were found (`TEST_FILES_TOTAL` > 0). If any has no data, omit the field entirely.
+**Always include `recommendations`:** one object per "3 Things to Improve" item, with a one-word lowercase `category` and the item's text verbatim. Write `[]` when there are none; never pad.
 
-Include test health data in the JSON when test files exist:
-```json
-  "test_health": {
-    "total_test_files": 47,
-    "tests_added_this_period": 5,
-    "regression_test_commits": 3,
-    "test_files_changed": 8
-  }
-```
+**Note:** Only include the `greptile` field (other bots: a `review_bots` object keyed by bot) if it has entries within the time window. Only include the `backlog` field if `TODOS.md` exists. Only include the `test_health` field if test files were found (`TEST_FILES_TOTAL` > 0). If any has no data, omit the field entirely.
 
-Include backlog data in the JSON when TODOS.md exists:
-```json
-  "backlog": {
-    "total_open": 28,
-    "p0_p1": 2,
-    "p2": 8,
-    "completed_this_period": 3,
-    "added_this_period": 1
-  }
-```
+Optional fields (omit when absent):
+- `"test_health": { "total_test_files": 47, "regression_test_commits": 3, "test_files_changed": 8 }`
+- `"backlog": { "total_open": 28, "p0_p1": 2, "p2": 8, "completed_this_period": 3, "added_this_period": 1 }`
 
 ### Step 14: Write the Narrative
 
 {{SECTION:report-format}}
 
+### Step 14.5: Weekly "Three Things That Changed" (optional)
+
+7d/1w repo retros only when `docs/weekly/` exists at physical `REPO_ROOT` (`git rev-parse --show-toplevel`) or explicitly asked (skip `compare`/`global`/other windows, non-interactive unless asked, or 0 user-visible changes; inline otherwise):
+1. Hard-refuse `README.md` read and repo write (inline only) if `docs`, `docs/weekly`, `docs/weekly/README.md`, or `<today>.md` is a symlink or resolves outside physical `REPO_ROOT` or inside physical `--path-format=absolute --git-dir` (`README.md` is format data only). Ask first if dirty, off/behind `<default>`, fetch failed, or a note exists locally or on `$RETRO_REF`.
+2. Write `<REPO_ROOT>/docs/weekly/<today>.md` exclusively (ask on collision) per **Three Things That Changed** above (1–3 bullets, verified PR/MR links, no plumbing).
+3. Optional draft: `RETRO_HISTORY_DIR` parent (else `~/.claude/skills/gstack/bin/gstack-paths --get` + `gstack-slug --get`; skip if unset); skip if symlinked, outside physical `GSTACK_STATE_ROOT`, or inside `REPO_ROOT`; create `weekly-social-<today>-<n>.md` exclusively (retry suffix on collision). **NEVER auto-post**.
+
+After delivering the repo-scoped report, run the following learning capture and result-save steps, then stop. Do not fall through into Global Retrospective Mode.
+
+{{LEARNINGS_LOG}}
+
+{{GBRAIN_SAVE_RESULTS}}
+
 ---
 
 ## Global Retrospective Mode
 
-When the user runs `/retro global` (or `/retro global 14d`), follow this flow instead of the repo-scoped Steps 1-14. This mode works from any directory — it does NOT require being inside a git repo.
+`/retro global [window]` follows only this flow and works outside a git repo.
 
 ### Global Step 1: Compute time window
 
@@ -466,20 +470,15 @@ DISCOVER_BIN=""
 [ -x ~/.claude/skills/gstack/bin/gstack-global-discover ] && DISCOVER_BIN=~/.claude/skills/gstack/bin/gstack-global-discover
 [ -z "$DISCOVER_BIN" ] && [ -x .claude/skills/gstack/bin/gstack-global-discover ] && DISCOVER_BIN=.claude/skills/gstack/bin/gstack-global-discover
 [ -z "$DISCOVER_BIN" ] && which gstack-global-discover >/dev/null 2>&1 && DISCOVER_BIN=$(which gstack-global-discover)
-[ -z "$DISCOVER_BIN" ] && [ -f bin/gstack-global-discover.ts ] && DISCOVER_BIN="bun run bin/gstack-global-discover.ts"
+[ -z "$DISCOVER_BIN" ] && [ -f bin/gstack-global-discover.ts ] && DISCOVER_BIN="bun --no-env-file --config=/dev/null run bin/gstack-global-discover.ts"
 echo "DISCOVER_BIN: $DISCOVER_BIN"
 ```
 
-If no binary is found, tell the user: "Discovery script not found. Run `bun run build` in the gstack directory to compile it." and stop.
-
-Run the discovery:
+If missing, tell the user to run `bun run build` in gstack and stop. Run discovery, read stderr from `/tmp/gstack-discover-stderr`, and parse stdout JSON:
 ```bash
 $DISCOVER_BIN --since "<window>" --format json 2>/tmp/gstack-discover-stderr
 ```
-
-Read the stderr output from `/tmp/gstack-discover-stderr` for diagnostic info. Parse the JSON output from stdout.
-
-If `total_sessions` is 0, say: "No AI coding sessions found in the last <window>. Try a longer window: `/retro global 30d`" and stop.
+If `total_sessions` is 0, suggest `/retro global 30d` and stop.
 
 ### Global Step 3: Run git log on each discovered repo
 
@@ -532,14 +531,14 @@ From the commit timestamps gathered in Step 3, group by date. For each date, cou
 
 From the discovery JSON, analyze tool usage patterns:
 - Which AI tool is used for which repos (exclusive vs. shared)
-- Session count per tool
+- Session count per tool (each discovery `tools` entry, by `label`)
 - Behavioral patterns (e.g., "Codex used exclusively for myapp, Claude Code for everything else")
 
-### Global Step 7: Aggregate and generate narrative
+### Global Step 7: Aggregate and draft narrative
 
-Structure the output with the **shareable personal card first**, then the full
-team/project breakdown below. The personal card is designed to be screenshot-friendly
-— everything someone would want to share on X/Twitter in one clean block.
+Draft the report below without publishing it yet. Load history in Global Step 8, insert its trends table after **All Projects Overview**, then save the completed snapshot in Global Step 9 and deliver the report. Reuse the drafted tweetable summary in the snapshot.
+
+Output the screenshot-friendly **personal card first**, then the team/project breakdown.
 
 ---
 
@@ -550,28 +549,22 @@ Week of Mar 14: 5 projects, 138 commits, 250k LOC across 5 repos | 48 AI session
 
 ## 🚀 Your Week: [user name] — [date range]
 
-This section is the **shareable personal card**. It contains ONLY the current user's
-stats — no team data, no project breakdowns. Designed to screenshot and post.
-
-Use the user identity from `git config user.name` to filter all per-repo git data.
-Aggregate across all repos to compute personal totals.
-
-Render as a single visually clean block. Left border only — no right border (LLMs
-can't align right borders reliably). Pad repo names to the longest name so columns
-align cleanly. Never truncate project names.
+Filter per-repo data by `git config user.name` and aggregate personal totals.
+The card contains only this user's stats, not team totals. Use a left border only;
+pad names to the longest name and never truncate them.
 
 ```
-╔═══════════════════════════════════════════════════════════════
+╔═════════════════════════════════════════════
 ║  [USER NAME] — Week of [date]
-╠═══════════════════════════════════════════════════════════════
+╠═════════════════════════════════════════════
 ║
 ║  [N] commits across [M] projects
 ║  +[X]k LOC added · [Y]k LOC deleted · [Z]k net
-║  [N] AI coding sessions (CC: X, Codex: Y, Gemini: Z)
+║  [N] AI coding sessions ([label]: X per tool)
 ║  [N]-day shipping streak 🔥
 ║
 ║  PROJECTS
-║  ─────────────────────────────────────────────────────────
+║  ───────────────────────────────────────
 ║  [repo_name_full]        [N] commits    +[X]k LOC    [solo/team]
 ║  [repo_name_full]        [N] commits    +[X]k LOC    [solo/team]
 ║  [repo_name_full]        [N] commits    +[X]k LOC    [solo/team]
@@ -585,25 +578,10 @@ align cleanly. Never truncate project names.
 ║  • [1-line description of third theme]
 ║
 ║  Powered by gstack
-╚═══════════════════════════════════════════════════════════════
+╚═════════════════════════════════════════════
 ```
 
-**Rules for the personal card:**
-- Only show repos where the user has commits. Skip repos with 0 commits.
-- Sort repos by user's commit count descending.
-- **Never truncate repo names.** Use the full repo name (e.g., `analyze_transcripts`
-  not `analyze_trans`). Pad the name column to the longest repo name so all columns
-  align. If names are long, widen the box — the box width adapts to content.
-- For LOC, use "k" formatting for thousands (e.g., "+64.0k" not "+64010").
-- Role: "solo" if user is the only contributor, "team" if others contributed.
-- Ship of the Week: the user's single highest-LOC PR across ALL repos.
-- Top Work: 3 bullet points summarizing the user's major themes, inferred from
-  commit messages. Not individual commits — synthesize into themes.
-  E.g., "Built /retro global — cross-project retrospective with AI session discovery"
-  not "feat: gstack-global-discover" + "feat: /retro global template".
-- The card must be self-contained. Someone seeing ONLY this block should understand
-  the user's week without any surrounding context.
-- Do NOT include team members, project totals, or context switching data here.
+**Card rules:** Only repos with user commits, sorted desc; widen to fit full names; format thousands as `+64.0k`; role `solo`/`team`; Ship of the Week = user's largest PR across all repos; Top Work = 3 themes from commits; self-contained, no team/project totals or context-switching data.
 
 **Personal streak:** Use the user's own commits across all repos (filtered by
 `--author`) to compute a personal streak, separate from the team streak.
@@ -612,8 +590,7 @@ align cleanly. Never truncate project names.
 
 ## Global Engineering Retro: [date range]
 
-Everything below is the full analysis — team data, project breakdowns, patterns.
-This is the "deep dive" that follows the shareable card.
+Full team/project analysis follows the personal card.
 
 ### All Projects Overview
 | Metric | Value |
@@ -621,7 +598,7 @@ This is the "deep dive" that follows the shareable card.
 | Projects active | N |
 | Total commits (all repos, all contributors) | N |
 | Total LOC | +N / -N |
-| AI coding sessions | N (CC: X, Codex: Y, Gemini: Z) |
+| AI coding sessions | N ([label]: X per tool) |
 | Active days | N |
 | Global shipping streak (any contributor, any repo) | N consecutive days |
 | Context switches/day | N avg (max: M) |
@@ -634,9 +611,7 @@ For each repo (sorted by commits descending):
 - AI sessions by tool
 
 **Your Contributions** (sub-section within each project):
-For each project, add a "Your contributions" block showing the current user's
-personal stats within that repo. Use the user identity from `git config user.name`
-to filter. Include:
+For each project, filter by `git config user.name` and include:
 - Your commits / total commits (with %)
 - Your LOC (+insertions / -deletions)
 - Your key work (inferred from YOUR commit messages only)
@@ -663,9 +638,8 @@ Format:
 
 ### Tool Usage Analysis
 Per-tool breakdown with behavioral patterns:
-- Claude Code: N sessions across M repos — patterns observed
-- Codex: N sessions across M repos — patterns observed
-- Gemini: N sessions across M repos — patterns observed
+- [label]: N sessions across M repos — patterns observed
+- `unattributed` (Antigravity): sessions, no repos
 
 ### Ship of the Week (Global)
 Highest-impact PR across ALL projects. Identify by LOC and commit messages.
@@ -681,31 +655,31 @@ Considering the full cross-project picture.
 ### Global Step 8: Load history & compare
 
 ```bash
+GSTACK_STATE_ROOT=$(~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT); : "${GSTACK_STATE_ROOT:?gstack-paths failed; reinstall with ./setup or /gstack-upgrade}"
 setopt +o nomatch 2>/dev/null || true  # zsh compat
-ls -t ~/.gstack/retros/global-*.json 2>/dev/null | head -5
+ls -t "$GSTACK_STATE_ROOT"/retros/global-*.json 2>/dev/null | head -5
 ```
 
 **Only compare against a prior retro with the same `window` value** (e.g., 7d vs 7d). If the most recent prior retro has a different window, skip comparison and note: "Prior global retro used a different window — skipping comparison."
 
-If a matching prior retro exists, load it with the Read tool. Show a **Trends vs Last Global Retro** table with deltas for key metrics: total commits, LOC, sessions, streak, context switches/day.
+If a matching prior retro exists, load it with the Read tool. Show a **Trends vs Last Global Retro** table with deltas for key metrics: total commits, LOC, sessions, streak, context switches/day. Missing tools count as 0.
 
 If no prior global retros exist, append: "First global retro recorded — run again next week to see trends."
 
 ### Global Step 9: Save snapshot
 
+Determine the next unused sequence number for today, using the same session-reminder date as Global Step 1:
 ```bash
-mkdir -p ~/.gstack/retros
-```
-
-Determine the next sequence number for today:
-```bash
+GSTACK_STATE_ROOT=$(~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT); : "${GSTACK_STATE_ROOT:?gstack-paths failed; reinstall with ./setup or /gstack-upgrade}"
 setopt +o nomatch 2>/dev/null || true  # zsh compat
-today=$(date +%Y-%m-%d)
-existing=$(ls ~/.gstack/retros/global-${today}-*.json 2>/dev/null | wc -l | tr -d ' ')
-next=$((existing + 1))
+mkdir -p "$GSTACK_STATE_ROOT"/retros
+today="<today>"
+next=1
+while [ -e "$GSTACK_STATE_ROOT/retros/global-${today}-${next}.json" ]; do next=$((next + 1)); done
+echo "RETRO_FILE: $GSTACK_STATE_ROOT/retros/global-${today}-${next}.json"
 ```
 
-Use the Write tool to save JSON to `~/.gstack/retros/global-${today}-${next}.json`:
+Use the Write tool to save JSON to the printed `RETRO_FILE`:
 
 ```json
 {
@@ -728,7 +702,7 @@ Use the Write tool to save JSON to `~/.gstack/retros/global-${today}-${next}.jso
     "deletions": 4200,
     "projects": 5,
     "active_days": 6,
-    "sessions": { "claude_code": 48, "codex": 8, "gemini": 3 },
+    "sessions": { "claude_code": 48, "codex": 8, "gemini": 3, "omp": 1 },
     "global_streak_days": 52,
     "avg_context_switches_per_day": 2.1
   },
@@ -743,10 +717,10 @@ Use the Write tool to save JSON to `~/.gstack/retros/global-${today}-${next}.jso
 When the user runs `/retro compare` (or `/retro compare 14d`):
 
 1. Run Steps 0.5-1 for the current window (default 7d) using the midnight-aligned start date (same logic as the main retro — e.g., if today is 2026-03-18 and window is 7d, `--since "2026-03-11T00:00:00"`)
-2. Run `gstack-retro-metrics` a second time for the immediately prior same-length window, using both `--since` and `--until` with midnight-aligned dates to avoid overlap (e.g., for a 7d window starting 2026-03-11: `--since "2026-03-04T00:00:00" --until "2026-03-11T00:00:00"`)
-3. Show a side-by-side comparison table with deltas and arrows
-4. Write a brief narrative highlighting the biggest improvements and regressions
-5. Save only the current-window snapshot to `.context/retros/` (same as a normal retro run); do **not** persist the prior-window metrics.
+2. Run `gstack-retro-metrics` a second time for the immediately prior same-length window, using both `--since` and `--until` (e.g., for a 7d window starting 2026-03-11: `--since "2026-03-04T00:00:00" --until "2026-03-10T23:59:59"`)
+3. Compute the windowed metrics in Steps 2-10 for each dataset, keeping current and prior values separate. Run Steps 11-11.5 only for the current report: streaks use full history and the shortcut ledger scans the current tree, so neither is a prior-window metric. Apply the freshness guard only to the current window; an inactive prior window is valid comparison data. For hour windows, capture one explicit end timestamp, then subtract the requested hours twice for the two starts. Git includes `--until`, so use one second before the current start for the prior end to avoid counting the boundary commit twice.
+4. In place of Step 12's saved-history comparison, show a **Current vs Prior Period** table for commits, logical SLOC, test ratio, sessions, and fix ratio. Show absolute deltas and percentage changes (ratio changes in percentage points); if the prior value is zero, report absolute change and percentage change as N/A. Highlight the biggest improvements and regressions in the Step 14 narrative.
+5. Run Steps 13-14 and the post-report capture for the current window only; do **not** persist the prior-window metrics. This comparison works on the first run and does not require saved history.
 
 ## Tone
 
@@ -757,18 +731,18 @@ When the user runs `/retro compare` (or `/retro compare 14d`):
 - **Praise should feel like something you'd actually say in a 1:1** — specific, earned, genuine
 - **Growth suggestions should feel like investment advice** — "this is worth your time because..." not "you failed at..."
 - Never compare teammates against each other negatively. Each person's section stands on its own.
-- Keep total output around 3000-4500 words (slightly longer to accommodate team sections)
+- Size the report to the window and the team: every section carries specific evidence, and a section with nothing to say is cut, not padded
 - Use markdown tables and code blocks for data, prose for narrative
-- Output directly to the conversation — do NOT write to filesystem (except the `.context/retros/` JSON snapshot)
+- Output narrative directly to the conversation; only the JSON snapshot (`$GSTACK_STATE_ROOT/projects/<slug>/retros/` or `$GSTACK_STATE_ROOT/retros/`) and Step 14.5's optional weekly note/draft write files
 
 ## Important Rules
 
-- ALL narrative output goes directly to the user in the conversation. The ONLY file written is the `.context/retros/` JSON snapshot.
+- ALL narrative output goes to the user in the conversation. Besides the JSON snapshot, only Step 14.5's optional weekly note/draft (never auto-posted) and the learnings/gbrain steps write files.
 - The metrics script analyzes `origin/<default>` (not local main which may be stale); when `RETRO_REF` says otherwise, disclose it
 - Display all timestamps in the user's local timezone (do not override `TZ`)
 - If `COMMITS: 0`, say so and suggest a different window
 - Round LOC/hour to nearest 50 (the script pre-rounds `LOC_PER_SESSION_HOUR`)
 - Treat merge commits as PR boundaries
-- Do not read CLAUDE.md or other docs — this skill is self-contained
-- On first run (no prior retros), skip comparison sections gracefully
-- **Global mode:** Does NOT require being inside a git repo. Saves snapshots to `~/.gstack/retros/` (not `.context/retros/`). Gracefully skip AI tools that aren't installed. Only compare against prior global retros with the same window value. If streak hits 365d cap, display as "365+ days".
+- Do not read CLAUDE.md or unrelated docs — this skill is self-contained; the CHANGELOG and optional inputs explicitly named above are exceptions
+- On first run (no prior retros), skip saved-history comparisons gracefully; explicit `compare` mode still computes its prior window
+- **Global mode:** Does NOT require being inside a git repo. Saves snapshots to `~/.gstack/retros/` (not the per-project history). Gracefully skip AI tools that aren't installed. Only compare against prior global retros with the same window value. If streak hits 365d cap, display as "365+ days".

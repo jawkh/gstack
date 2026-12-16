@@ -63,7 +63,7 @@ The hook reads \`file_path\` from the Edit/Write tool input JSON, then returns
 `;
 
 /** Phrases that assert something OTHER than the agent is doing the enforcing. */
-const AUTO_ENFORCEMENT = ['permissionDecision', 'The hook reads', 'Hooks are session-scoped'];
+const AUTO_ENFORCEMENT = ['permissionDecision', 'The hook reads', 'The hook also checks', 'The hook runs through', 'Hooks are session-scoped'];
 
 describe('GHCP safety enforcement (copilot adapter)', () => {
   test('hook-as-enforcer prose is removed entirely', () => {
@@ -190,8 +190,11 @@ survives
     test('every safety skill names the agent as the enforcement point', () => {
       for (const s of present) {
         const body = fs.readFileSync(gen(s), 'utf-8');
+        expect(body).toStartWith('---\n');
         expect(body).toContain('YOU are the only enforcement point.');
         expect(body).toContain('## How it works (GitHub Copilot CLI)');
+        expect(body).not.toContain('Every Bash and PowerShell command is checked');
+        expect(body).not.toContain('Ending the session stops its hooks');
       }
     });
 

@@ -3,6 +3,8 @@ import { defineHost } from './define-host';
 const claude = defineHost({
   name: 'claude',
   displayName: 'Claude Code',
+  tier: 'full',
+  capabilities: { toolExecution: true, questions: 'native', planMode: true, delegation: true, browser: true, safetyHooks: 'enforced' },
 
   usesEnvVars: false,  // primary host — literal ~ paths, no $GSTACK_ROOT env vars
 
@@ -15,13 +17,16 @@ const claude = defineHost({
     // allowed-tools/hooks; bin/gstack-brain-context-load reads gbrain: — which
     // is why gbrain and hooks are NOT stripped). Stripping them trims the
     // always-on frontmatter catalog every session loads.
-    stripFields: ['sensitive', 'voice-triggers', 'interactive', 'benefits-from'],
+    stripFields: ['sensitive', 'manual_only', 'voice-triggers', 'interactive', 'benefits-from', 'codex_default_prompt'],
     descriptionLimit: null,
+    conditionalFields: [
+      { if: { manual_only: true }, add: { 'disable-model-invocation': true } },
+    ],
   },
 
   generation: {
     generateMetadata: false,
-    skipSkills: ['claude'],  // the /claude outside-voice skill is for non-Claude hosts; /codex stays (it IS a Claude skill wrapping codex exec)
+    skipSkills: ['claude-code'],  // An outside reviewer must use a different harness.
   },
 
   pathRewrites: [],  // Claude is the primary host — no rewrites needed
@@ -31,8 +36,13 @@ const claude = defineHost({
     linkingStrategy: 'real-dir-symlink',
   },
 
-  coAuthorTrailer: 'Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>',
+  coAuthorTrailer: 'Co-Authored-By: Claude <noreply@anthropic.com>',
   learningsMode: 'full',
+
+  transcripts: {
+    root: '~/.claude/projects/<slug>/*.jsonl',
+    layout: 'one folder per workspace; <slug> is the workspace path with every character that is not a letter or digit turned into "-"',
+  },
 });
 
 export default claude;

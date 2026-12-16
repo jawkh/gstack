@@ -7,7 +7,7 @@
  *
  * Baseline rebased v1.57.7.0 → v1.64.1.0: two parallel v1.64 waves (the
  * code-smell fix wave and main's #2571) each added shared-preamble prose,
- * pushing document-release / design-consultation / cso past their ratios on
+ * pushing document-release / design-consultation past their ratios on
  * the v1.57.7.0 anchor. The v1.64.1.0 baseline captures current UNION sizes
  * (skeleton + sections/*.md, matching what the harness measures) so the
  * per-skill ratios still catch future bloat.
@@ -17,8 +17,8 @@
  * GSTACK REVIEW REPORT pushed the three plan-review skills past the 5% ratchet
  * on the v1.53 anchor even after exhaustive compression. Before that,
  * v1.44.1 → v1.53.0.0: brain-aware-planning (v1.49–v1.52) + the v1.53
- * redaction guard. Historical baselines are retained in test/fixtures/ for
- * the audit trail.
+ * redaction guard. Superseded baselines live in git history, not
+ * test/fixtures/.
  *
  * Periodic-tier LLM-judge parity (paid) lands in Phase B (v2.0.0.0)
  * alongside the sections/ extraction. Plumbing is in parity-harness.ts.

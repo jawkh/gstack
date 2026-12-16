@@ -30,6 +30,7 @@ afterEach(() => { fs.rmSync(tmpHome, { recursive: true, force: true }); });
 
 function cfg(args: string[]): string {
   return execFileSync(CONFIG_BIN, args, {
+    timeout: 30_000,
     encoding: "utf-8",
     env: { ...process.env, GSTACK_HOME: tmpHome },
   }).trim();
@@ -47,6 +48,7 @@ describe("founder_resources config key (#538)", () => {
 
   test("invalid values are rejected to the default, never persisted as-is", () => {
     execFileSync(CONFIG_BIN, ["set", "founder_resources", "banana"], {
+      timeout: 30_000,
       encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, GSTACK_HOME: tmpHome },
     });
@@ -59,7 +61,7 @@ describe("office-hours section gates on the key (#538)", () => {
 
   test("the opt-out check precedes any resource content", () => {
     const gate = src.indexOf("gstack-config get founder_resources");
-    const pool = src.indexOf("Resource Pool");
+    const pool = src.indexOf("bin/gstack-founder-resources");
     expect(gate).toBeGreaterThan(-1);
     expect(pool).toBeGreaterThan(-1);
     expect(gate).toBeLessThan(pool);
